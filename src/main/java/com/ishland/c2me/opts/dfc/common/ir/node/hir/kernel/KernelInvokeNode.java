@@ -40,7 +40,7 @@ public enum KernelInvokeNode implements HIRNode {
     @Override
     public IrType compute(IrGraph graph, int id, GraphContext ctx) {
         final int callee = IrNode.memory(graph, id, 0);
-        return TypeUtil.getMemoryType(graph, callee);
+        return TypeUtil.getValueType(graph, callee);
     }
 
     @Override

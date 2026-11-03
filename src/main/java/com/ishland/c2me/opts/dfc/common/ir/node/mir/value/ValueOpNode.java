@@ -5,6 +5,7 @@ import com.ishland.c2me.opts.dfc.common.ir.node.IrNode;
 import com.ishland.c2me.opts.dfc.common.ir.node.mir.MIRNode;
 import com.ishland.c2me.opts.dfc.common.ir.type.FormalType;
 import com.ishland.c2me.opts.dfc.common.ir.type.IrType;
+import com.ishland.c2me.opts.dfc.common.ir.type.util.TypeUtil;
 
 import java.util.logging.Level;
 
@@ -14,7 +15,7 @@ import java.util.logging.Level;
 /// may be emitted multiple times.
 public interface ValueOpNode extends MIRNode {
     static IrType verifyValue(IrType type) {
-        type = type.getValueType();
+        type = TypeUtil.getValueType(type);
         if (type == FormalType.BOT) {
             final var error = new IllegalStateException("ValueNode produces FormalType.BOT");
             LOGGER.log(Level.SEVERE, "ValueNode produces FormalType.BOT! Please check the IR graph.", error);

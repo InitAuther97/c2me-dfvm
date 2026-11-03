@@ -12,7 +12,11 @@ public final class TypeUtil {
 
     /// Read a stored type and extract its value component, if compound.
     public static IrType getValueType(IrGraph graph, int id) {
-        final var type = graph.getType(id);
+        return getValueType(graph.getType(id));
+    }
+
+    /// Extract the value component of a type, if compound.
+    public static IrType getValueType(IrType type) {
         return type instanceof MemoryValueType mv ? mv.getValueType() : type;
     }
 
