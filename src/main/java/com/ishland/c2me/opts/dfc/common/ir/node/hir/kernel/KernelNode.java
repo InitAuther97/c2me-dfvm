@@ -67,7 +67,7 @@ public record KernelNode(
     public IrType compute(IrGraph graph, int id, GraphContext ctx) {
         if (foreign != null) {
             // No body to solve from: the declared return type is final
-            return returnType;
+            return null;
         }
         final int root = findRoot(graph, id);
         if (root == -1) {
