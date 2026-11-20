@@ -1,0 +1,246 @@
+package com.ishland.c2me.opts.dfc.common.poc.benchmark;
+
+import com.sun.management.ThreadMXBean;
+import one.profiler.AsyncProfiler;
+import org.apache.logging.log4j.Logger;
+
+import java.io.IOException;
+import java.io.UncheckedIOException;
+import java.lang.management.GarbageCollectorMXBean;
+import java.lang.management.ManagementFactory;
+import java.nio.file.Files;
+import java.nio.file.Path;
+import java.time.Duration;
+import java.util.ArrayList;
+import java.util.HashSet;
+import java.util.List;
+import java.util.Locale;
+import java.util.Objects;
+import java.util.concurrent.CancellationException;
+import java.util.function.Supplier;
+
+/** Single-threaded, in-process benchmarking without launchers or annotation processing. */
+public final class BenchmarkRunner {
+
+    public static final String PROPERTY_PREFIX = "c2me.dfc.benchmark.";
+    @SuppressWarnings("unused") // Write-only volatile publication is intentional.
+    private static volatile Object blackhole;
+
+    private static final AsyncProfiler PROFILER = AsyncProfiler.getInstance();
+
+    private BenchmarkRunner() {
+    }
+
+    /** Return the computed result; publishing it on every invocation keeps writes observable. */
+    @FunctionalInterface
+    public interface Operation {
+        Object run();
+    }
+
+    public record Benchmark(String name, Operation operation) {
+        public Benchmark {
+            if (Objects.requireNonNull(name).isBlank()) throw new IllegalArgumentException("Empty benchmark name");
+            Objects.requireNonNull(operation);
+        }
+    }
+
+    public record Config(Path reportDir, int warmupIterations, int measurementIterations,
+                         Duration warmupIterationTime, Duration measurementIterationTime,
+                         int operationsPerBatch) {
+        public Config {
+            if (reportDir == null) throw new IllegalArgumentException("reportDir is null");
+            if (warmupIterations < 0) throw new IllegalArgumentException("Warmup iterations must be nonnegative");
+            if (measurementIterations <= 0) throw new IllegalArgumentException("Measurement iterations must be positive");
+            if (Objects.requireNonNull(warmupIterationTime).toNanos() <= 0) throw new IllegalArgumentException("Warmup iteration time must be positive");
+            if (Objects.requireNonNull(measurementIterationTime).toNanos() <= 0) throw new IllegalArgumentException("Measurement iteration time must be positive");
+            if (operationsPerBatch <= 0) throw new IllegalArgumentException("Operations per batch must be positive");
+        }
+
+        public static Config defaults() {
+            return new Config(Path.of("."), 10, 5, Duration.ofSeconds(2), Duration.ofSeconds(2), 16);
+        }
+
+        public static Config fromSystemProperties() {
+            final Config defaults = defaults();
+            return new Config(
+                    Path.of(System.getProperty(PROPERTY_PREFIX + "reportDir", defaults.reportDir.toString())),
+                    Integer.parseInt(System.getProperty(PROPERTY_PREFIX + "warmupIterations", Integer.toString(defaults.warmupIterations))),
+                    Integer.parseInt(System.getProperty(PROPERTY_PREFIX + "measurementIterations", Integer.toString(defaults.measurementIterations))),
+                    Duration.ofMillis(Long.parseLong(System.getProperty(PROPERTY_PREFIX + "warmupIterationMillis", Long.toString(defaults.warmupIterationTime.toMillis())))),
+                    Duration.ofMillis(Long.parseLong(System.getProperty(PROPERTY_PREFIX + "measurementIterationMillis", Long.toString(defaults.measurementIterationTime.toMillis())))),
+                    Integer.parseInt(System.getProperty(PROPERTY_PREFIX + "operationsPerBatch", Integer.toString(defaults.operationsPerBatch)))
+            );
+        }
+
+        public Config withDir(Path configDir) {
+            return new Config(configDir,  warmupIterations, measurementIterations, warmupIterationTime, measurementIterationTime, operationsPerBatch);
+        }
+    }
+
+    /** Allocation is local to this thread; GC counts/time are JVM-wide observations. */
+    public record Iteration(long operations, long elapsedNanos, long allocatedBytes, long gcCount, long gcMillis) {
+        public double nanosPerOperation() {
+            return (double) elapsedNanos / operations;
+        }
+
+        public double bytesPerOperation() {
+            return allocatedBytes < 0 ? Double.NaN : (double) allocatedBytes / operations;
+        }
+    }
+
+    public record Result(String name, List<Iteration> measurements) {
+        public Result {
+            measurements = List.copyOf(measurements);
+            if (measurements.isEmpty()) throw new IllegalArgumentException("No measurements");
+        }
+
+        public double nanosPerOperation() {
+            long nanos = 0;
+            long operations = 0;
+            for (Iteration iteration : measurements) {
+                nanos += iteration.elapsedNanos;
+                operations += iteration.operations;
+            }
+            return (double) nanos / operations;
+        }
+
+        public double bytesPerOperation() {
+            long bytes = 0;
+            long operations = 0;
+            for (Iteration iteration : measurements) {
+                if (iteration.allocatedBytes < 0) return Double.NaN;
+                bytes += iteration.allocatedBytes;
+                operations += iteration.operations;
+            }
+            return (double) bytes / operations;
+        }
+    }
+
+    /** Setup runs once; each benchmark completes warmup and measurement before the next starts. */
+    public static List<Result> run(Config config, Supplier<List<Benchmark>> setup, Logger logger) {
+        Objects.requireNonNull(config);
+        Objects.requireNonNull(logger);
+        final List<Benchmark> benchmarks = List.copyOf(setup.get());
+        if (benchmarks.isEmpty()) throw new IllegalArgumentException("No benchmarks");
+        final HashSet<String> names = new HashSet<>();
+        for (Benchmark benchmark : benchmarks) {
+            if (!names.add(benchmark.name)) throw new IllegalArgumentException("Duplicate benchmark: " + benchmark.name);
+        }
+        final Counters counters = new Counters();
+        try {
+            Files.createDirectories(config.reportDir);
+        } catch (IOException e) {
+            throw new UncheckedIOException(e);
+        }
+        String directory = config.reportDir.toAbsolutePath().toString();
+        logger.info("Java {}; warmup: {} iterations, {} ms/iteration; measurement: {} iterations, {} ms/iteration; {} operations/clock check; dump at {}",
+                System.getProperty("java.version"), config.warmupIterations,
+                config.warmupIterationTime.toMillis(), config.measurementIterations,
+                config.measurementIterationTime.toMillis(), config.operationsPerBatch,
+                directory);
+        logger.info("Requesting GC before warmup");
+        blackhole = null;
+        System.gc(); // Release setup garbage before warmup; the JVM decides whether and when to collect.
+        final List<Result> results = new ArrayList<>();
+        for (Benchmark benchmark : benchmarks) {
+            final List<Iteration> measurements = new ArrayList<>(config.measurementIterations);
+            for (int round = 0; round < config.warmupIterations; round++) {
+                runAndLogIteration("warmup", round, config.warmupIterations, benchmark,
+                        config.warmupIterationTime, config.operationsPerBatch, counters, logger);
+            }
+            try {
+                PROFILER.execute("start,event=cpu");
+            } catch (IOException e) {
+                throw new UncheckedIOException(e);
+            }
+            for (int round = 0; round < config.measurementIterations; round++) {
+                measurements.add(runAndLogIteration("measurement", round, config.measurementIterations, benchmark,
+                        config.measurementIterationTime, config.operationsPerBatch, counters, logger));
+            }
+            try {
+                String result = PROFILER.execute("dump,flat=25");
+                Files.writeString(config.reportDir.resolve(benchmark.name), result);
+                PROFILER.stop();
+            } catch (IOException e) {
+                throw new RuntimeException(e);
+            }
+            final Result result = new Result(benchmark.name, measurements);
+            double min = Double.POSITIVE_INFINITY;
+            double max = 0;
+            for (Iteration iteration : result.measurements) {
+                min = Math.min(min, iteration.nanosPerOperation());
+                max = Math.max(max, iteration.nanosPerOperation());
+            }
+            logger.info("{}", String.format(Locale.ROOT, "%s: %.3f us/op (iteration range %.3f–%.3f), %.1f B/op",
+                    result.name, result.nanosPerOperation() / 1000.0, min / 1000.0, max / 1000.0, result.bytesPerOperation()));
+            results.add(result);
+        }
+        return List.copyOf(results);
+    }
+
+    private static Iteration runAndLogIteration(String phase, int round, int rounds, Benchmark benchmark,
+                                                Duration iterationTime, int operationsPerBatch,
+                                                Counters counters, Logger logger) {
+        final Iteration iteration = runIteration(benchmark.operation, iterationTime, operationsPerBatch, counters);
+        logger.info("{}", String.format(Locale.ROOT, "%s %d/%d %s: %.3f us/op, %d ops, %.1f B/op, %d GC / %d ms",
+                phase, round + 1, rounds, benchmark.name, iteration.nanosPerOperation() / 1000.0,
+                iteration.operations, iteration.bytesPerOperation(), iteration.gcCount, iteration.gcMillis));
+        return iteration;
+    }
+
+    private static Iteration runIteration(Operation operation, Duration iterationTime, int operationsPerBatch, Counters counters) {
+        final long duration = iterationTime.toNanos();
+        final long gcCountBefore = counters.gcCount();
+        final long gcMillisBefore = counters.gcMillis();
+        final long bytesBefore = counters.allocatedBytes();
+        long operations = 0;
+        final long start = System.nanoTime();
+        long elapsed;
+        do {
+            if (Thread.currentThread().isInterrupted()) throw new CancellationException("Benchmark interrupted");
+            for (int i = 0; i < operationsPerBatch; i++) {
+                blackhole = operation.run();
+            }
+            operations += operationsPerBatch;
+            elapsed = System.nanoTime() - start;
+        } while (elapsed < duration);
+        final long bytesAfter = counters.allocatedBytes();
+        return new Iteration(operations, elapsed, bytesBefore < 0 || bytesAfter < 0 ? -1 : bytesAfter - bytesBefore,
+                counters.gcCount() - gcCountBefore, counters.gcMillis() - gcMillisBefore);
+    }
+
+    private static final class Counters {
+        private final List<GarbageCollectorMXBean> collectors = ManagementFactory.getGarbageCollectorMXBeans();
+        private final ThreadMXBean allocationBean;
+        private final long threadId = Thread.currentThread().threadId();
+
+        private Counters() {
+            ThreadMXBean allocationBean = null;
+            if (ManagementFactory.getThreadMXBean() instanceof ThreadMXBean bean && bean.isThreadAllocatedMemorySupported()) {
+                try {
+                    if (!bean.isThreadAllocatedMemoryEnabled()) bean.setThreadAllocatedMemoryEnabled(true);
+                    allocationBean = bean;
+                } catch (SecurityException | UnsupportedOperationException ignored) {
+                    // Allocation accounting is optional; time and operation counts remain available.
+                }
+            }
+            this.allocationBean = allocationBean;
+        }
+
+        private long allocatedBytes() {
+            return allocationBean == null ? -1 : allocationBean.getThreadAllocatedBytes(threadId);
+        }
+
+        private long gcCount() {
+            long total = 0;
+            for (GarbageCollectorMXBean collector : collectors) total += Math.max(0, collector.getCollectionCount());
+            return total;
+        }
+
+        private long gcMillis() {
+            long total = 0;
+            for (GarbageCollectorMXBean collector : collectors) total += Math.max(0, collector.getCollectionTime());
+            return total;
+        }
+    }
+}

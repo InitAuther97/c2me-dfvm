@@ -25,25 +25,43 @@ dependencies {
 	implementation "net.fabricmc:fabric-loader:${project.loader_version}"
 
 	// Fabric API. This is technically optional, but you probably want it anyway.
-	implementation "net.fabricmc.fabric-api:fabric-api:${project.fabric_api_version}"
+	modImplementation "net.fabricmc.fabric-api:fabric-api:${project.fabric_api_version}"
+
+	// Source: https://mvnrepository.com/artifact/tools.profiler/async-profiler
+	implementation "tools.profiler:async-profiler:4.6"
 }
 
 loom {
     useIntermediateMappings = true
     intermediaryUrl = 'https://repo.codemc.io/repository/relativitymc/org/relativitymc/intermediary/%1$s/intermediary-%1$s-v2.jar'
+
+    runs {
+        configureEach {
+            vmArg '--add-modules=jdk.incubator.vector'
+        }
+    }
 }
 
 processResources {
-	def version = project.version
-	inputs.property "version", version
+	def resourceProperties = [
+		version: project.version,
+		loader_version: project.loader_version,
+		minecraft_version: project.minecraft_version
+	]
+	inputs.properties resourceProperties
 
 	filesMatching("fabric.mod.json") {
-		expand "version": version
+		expand resourceProperties
 	}
 }
 
 tasks.withType(JavaCompile).configureEach {
 	it.options.release = 25
+    it.options.compilerArgs += ['--add-modules', 'jdk.incubator.vector']
+}
+
+tasks.withType(JavaExec).configureEach {
+    jvmArgs '--add-modules=jdk.incubator.vector'
 }
 
 java {
