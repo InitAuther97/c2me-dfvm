@@ -34,7 +34,7 @@ public final class TerralithSplineFixtures {
         if (!body.get("type").getAsString().equals("minecraft:spline")) {
             throw new IllegalArgumentException("Expected a spline in Terralith density function " + source);
         }
-        final Codec<I> coordinateCodec = Codec.STRING.xmap(name -> coordinates.apply(Identifier.of(name).toString()), coordinate -> {
+        final Codec<I> coordinateCodec = Codec.STRING.xmap(name -> coordinates.apply(Identifier.of(name).toString()), _ -> {
             throw new UnsupportedOperationException("Benchmark fixtures are decode-only");
         });
         return Spline.createCodec(coordinateCodec).parse(JsonOps.INSTANCE, body.get("spline"))
