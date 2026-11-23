@@ -417,7 +417,7 @@ public final class BatchedSpline implements Sampler {
                             children[first + i] = compile(value);
                         }
                     }
-                    node = new Node(executionOrder.size(), coordinateIndex, 0.0F, locations, derivatives, constants, children, first, last);
+                    node = new Node(executionOrder.size(), coordinateIndex, 0.0F, locations1, derivatives1, constants, children, first, last);
                 }
             }
             nodes.put(spline, node);
