@@ -14,45 +14,40 @@ import net.minecraft.world.gen.sampler.SamplingContext;
 
 import java.lang.invoke.MethodHandles;
 import java.lang.invoke.VarHandle;
-import java.util.ArrayList;
-import java.util.Arrays;
-import java.util.BitSet;
-import java.util.HashMap;
-import java.util.Map;
-import java.util.Objects;
+import java.util.*;
 import java.util.function.Function;
 
 /**
- * Prototype spline sampler with uniform interval bucketing and grouped child evaluation.
+ * Prototype spline sampler with uniform interval bucketing and a fixed spline execution order.
  * Construct with {@code new BatchedSpline(compileContext, densityFunction.spline())}.
  *
  * <p>Coordinates are filled lazily for the entire region, as in Minecraft's batch strategy.
  * Spline evaluation uses bounded chunks. Inputs are bucketed uniformly into intervals;
- * range-covering NaN endpoints mark outer buckets for subsequent extrapolation. Small groups
- * use scalar recursion. Shared sub-splines are memoized per position,
- * including NaN results. Bucket membership uses chunk-relative bit sets; coordinate reads
- * and result writes use those same positions without packing intermediate arrays.
+ * range-covering NaN endpoints mark outer buckets for subsequent extrapolation. Construction
+ * schedules children before parents. Each chunk first propagates requested positions from
+ * parents to children, then evaluates that fixed schedule without recursive spline calls.
+ * Shared children combine all requests and compute each position once, including NaN results.
+ * Bucket membership uses chunk-relative bit sets; coordinate reads and result writes use
+ * those same positions without packing intermediate arrays.
  * With the SampleBuffer accessor mixin applied, coordinate reads use backing arrays and
  * completed chunks use bulk array copies. Plain JVM runs use a cached VarHandle when
  * the backing field is accessible, retaining get/set as a fallback.
  *
  * <p>Compilation snapshots spline tables. Callers can retain a {@link Workspace} for repeated
  * prefilled evaluations. Otherwise, evaluation scratch is local to each call. Scratch is bounded
- * by the chunk size and compiled spline graph rather than the whole region. Memo readiness is
- * reset for every chunk; values never carry over between calls.
+ * by the chunk size and compiled spline graph rather than the whole region. Requested-position
+ * masks reset for every chunk; values never carry over between calls.
  * Coordinate buffers remain live until {@link #fill} finishes. This class is standalone and
  * does not replace Minecraft's spline sampler or participate in IR lowering.
  */
 public final class BatchedSpline implements Sampler {
 
     public static final int DEFAULT_BATCH_SIZE = 1024;
-    public static final int DEFAULT_MIN_GROUP_SIZE = 16;
 
     private final Node root;
     private final Sampler[] coordinates;
-    private final int nodeCount;
+    private final Node[] executionOrder;
     private final int batchSize;
-    private final int minimumGroupSize;
 
     public BatchedSpline(DensityFunction.CompileContext context,
                          Spline<SplineDensityFunction.DensityFunctionWrapper> spline) {
@@ -62,25 +57,23 @@ public final class BatchedSpline implements Sampler {
     /** Allows using already compiled coordinate samplers or other spline coordinate types. */
     public <I extends ToFloatFunction<?>> BatchedSpline(
             Spline<I> spline, Function<? super I, ? extends Sampler> coordinateCompiler) {
-        this(spline, coordinateCompiler, DEFAULT_BATCH_SIZE, DEFAULT_MIN_GROUP_SIZE);
+        this(spline, coordinateCompiler, DEFAULT_BATCH_SIZE);
     }
 
     /**
      * @param batchSize maximum number of positions held in spline evaluation scratch
-     * @param minimumGroupSize groups smaller than this use memoized scalar recursion
      */
     public <I extends ToFloatFunction<?>> BatchedSpline(
             Spline<I> spline, Function<? super I, ? extends Sampler> coordinateCompiler,
-            int batchSize, int minimumGroupSize) {
-        if (batchSize <= 0 || minimumGroupSize <= 0) {
-            throw new IllegalArgumentException("Batch size and minimum group size must be positive");
+            int batchSize) {
+        if (batchSize <= 0) {
+            throw new IllegalArgumentException("Batch size must be positive");
         }
         final Builder<I> builder = new Builder<>(Objects.requireNonNull(coordinateCompiler));
         this.root = builder.compile(Objects.requireNonNull(spline));
         this.coordinates = builder.coordinates.toArray(Sampler[]::new);
-        this.nodeCount = builder.nodes.size();
+        this.executionOrder = builder.executionOrder.toArray(Node[]::new);
         this.batchSize = batchSize;
-        this.minimumGroupSize = minimumGroupSize;
     }
 
     @Override
@@ -93,7 +86,7 @@ public final class BatchedSpline implements Sampler {
             return;
         }
         try (BatchCoordinates input = new BatchCoordinates(context, region, coordinates)) {
-            fillBatch(input, output, new Evaluation(nodeCount, Math.min(batchSize, output.count())));
+            fillBatch(input, output, new Evaluation(executionOrder.length, Math.min(batchSize, output.count())));
         }
     }
 
@@ -118,7 +111,7 @@ public final class BatchedSpline implements Sampler {
         return new Workspace(this);
     }
 
-    /** Reuses caller-owned scratch, growing memo buffers and frames lazily as paths are reached. */
+    /** Reuses caller-owned scratch, allocating node buffers lazily as their positions are requested. */
     public void fillPrefilled(SampleBuffer output, float[][] coordinateInputs, Workspace workspace) {
         if (workspace.owner != this) throw new IllegalArgumentException("Workspace belongs to another spline");
         validatePrefilledInputs(output, coordinateInputs);
@@ -157,9 +150,9 @@ public final class BatchedSpline implements Sampler {
             int base = 0;
             while (base < output.count()) {
                 final int count = Math.min(capacity, output.count() - base);
-                evaluation.begin(base, count);
-                evaluate(root, evaluation.selected, evaluation, 0);
-                final float[] values = evaluation.memo(root).values;
+                evaluation.begin(base);
+                execute(evaluation, count);
+                final float[] values = evaluation.states[root.id].values;
                 if (outputElements != null) {
                     System.arraycopy(values, 0, outputElements, base, count);
                 } else {
@@ -178,7 +171,10 @@ public final class BatchedSpline implements Sampler {
         return elements != null ? (float[]) elements.get(buffer) : null;
     }
 
-    /** Resolved once, only when buffers have not been transformed by Mixin. */
+    /**
+     * Caches reflective access to SampleBuffer storage when the Mixin accessor is unavailable.
+     * Resolution runs once; failure leaves coordinate reads and output writes using get/set.
+     */
     private static final class PlainBufferAccess {
         private static final VarHandle ELEMENTS = findElements();
 
@@ -197,66 +193,83 @@ public final class BatchedSpline implements Sampler {
     public float sample(SamplingContext context, int x, int y, int z) {
         if (root.coordinate < 0) return root.constant;
         final SingleCoordinates input = new SingleCoordinates(context, coordinates, x, y, z);
-        final Evaluation evaluation = new Evaluation(nodeCount, 1);
+        final Evaluation evaluation = new Evaluation(executionOrder.length, 1);
         evaluation.coordinates = input;
-        return sample(root, 0, evaluation);
+        evaluation.begin(0);
+        execute(evaluation, 1);
+        return evaluation.states[root.id].values[0];
     }
 
-    private void evaluate(Node node, BitSet positions, Evaluation evaluation, int depth) {
-        final Memo memo = evaluation.memo(node);
+    private void execute(Evaluation evaluation, int count) {
+        evaluation.state(root).requested.set(0, count);
+        // Reverse topological order collects every parent's requests before visiting a child.
+        for (int i = executionOrder.length - 1; i >= 0; i--) {
+            final Node node = executionOrder[i];
+            final NodeState state = evaluation.states[node.id];
+            if (state != null && !state.requested.isEmpty()) prepare(node, state, evaluation);
+        }
+        // Every selected endpoint result is now scheduled before the parent that loads it.
+        for (Node node : executionOrder) {
+            final NodeState state = evaluation.states[node.id];
+            if (state != null && !state.requested.isEmpty()) evaluate(node, state, evaluation);
+        }
+    }
+
+    private void prepare(Node node, NodeState state, Evaluation evaluation) {
+        if (node.coordinate < 0
+                || node.firstEndpoint == node.lastEndpoint && node.children[node.firstEndpoint] == null) return;
+
+        final float[] coordinateElements = evaluation.coordinates.array(node.coordinate);
+        for (int position = state.requested.nextSetBit(0); position >= 0; position = state.requested.nextSetBit(position + 1)) {
+            final int inputIndex = evaluation.base + position;
+            final float input = coordinateElements != null ? coordinateElements[inputIndex]
+                    : evaluation.coordinates.get(node.coordinate, inputIndex);
+            state.enqueue(findRange(node.locations, input), position);
+        }
+
+        for (int i = 0; i < state.activeGroupCount; i++) {
+            final int groupIndex = state.activeGroups[i];
+            final Group group = node.groups[groupIndex];
+            final BitSet positions = state.groups[groupIndex];
+            if (group.left != null) evaluation.state(group.left).requested.or(positions);
+            if (group.right != null && group.right != group.left) evaluation.state(group.right).requested.or(positions);
+        }
+    }
+
+    private void evaluate(Node node, NodeState state, Evaluation evaluation) {
+        if (node.coordinate < 0) {
+            for (int position = state.requested.nextSetBit(0); position >= 0; position = state.requested.nextSetBit(position + 1)) {
+                state.values[position] = node.constant;
+            }
+            return;
+        }
+        final float[] coordinateElements = evaluation.coordinates.array(node.coordinate);
         if (node.firstEndpoint == node.lastEndpoint && node.children[node.firstEndpoint] == null) {
             final float location = node.locations[node.firstEndpoint];
             final float derivative = node.derivatives[node.firstEndpoint];
             final float value = node.constants[node.firstEndpoint];
-            final float[] coordinateElements = evaluation.coordinates.array(node.coordinate);
-            for (int position = positions.nextSetBit(0); position >= 0; position = positions.nextSetBit(position + 1)) {
-                if (memo.ready.get(position)) continue;
+            for (int position = state.requested.nextSetBit(0); position >= 0; position = state.requested.nextSetBit(position + 1)) {
                 final int inputIndex = evaluation.base + position;
                 final float input = coordinateElements != null ? coordinateElements[inputIndex]
                         : evaluation.coordinates.get(node.coordinate, inputIndex);
-                memo.values[position] = derivative == 0.0F ? value : value + derivative * (input - location);
-                memo.ready.set(position);
+                state.values[position] = derivative == 0.0F ? value : value + derivative * (input - location);
             }
             return;
         }
-        final Frame frame = evaluation.frame(depth, node.groups.length);
-        frame.missing.or(positions);
-        frame.missing.andNot(memo.ready);
-        if (frame.missing.isEmpty()) return;
 
-        final float[] coordinateElements = evaluation.coordinates.array(node.coordinate);
-        for (int position = frame.missing.nextSetBit(0); position >= 0; position = frame.missing.nextSetBit(position + 1)) {
-            final int inputIndex = evaluation.base + position;
-            final float input = coordinateElements != null ? coordinateElements[inputIndex]
-                    : evaluation.coordinates.get(node.coordinate, inputIndex);
-            final int range = findRange(node.locations, input);
-            frame.enqueue(range, position);
-        }
-
-        for (int i = 0; i < frame.activeGroupCount; i++) {
-            final int groupIndex = frame.activeGroups[i];
+        for (int i = 0; i < state.activeGroupCount; i++) {
+            final int groupIndex = state.activeGroups[i];
             final Group group = node.groups[groupIndex];
-            final BitSet groupPositions = frame.groups[groupIndex];
-            final int groupCount = frame.groupCounts[groupIndex];
-            if (groupCount < minimumGroupSize) {
-                for (int position = groupPositions.nextSetBit(0); position >= 0; position = groupPositions.nextSetBit(position + 1)) {
-                    if (group.left != null) sample(group.left, position, evaluation);
-                    if (group.right != null) sample(group.right, position, evaluation);
-                }
-            } else {
-                if (group.left != null) evaluate(group.left, groupPositions, evaluation, depth + 1);
-                if (group.right != null) evaluate(group.right, groupPositions, evaluation, depth + 1);
-            }
+            final BitSet positions = state.groups[groupIndex];
             if (group.extrapolationEndpoint >= 0) {
                 final int endpoint = group.extrapolationEndpoint;
-                final float[] values = group.left != null ? evaluation.memo(group.left).values : null;
-                for (int position = groupPositions.nextSetBit(0); position >= 0; position = groupPositions.nextSetBit(position + 1)) {
+                final float[] values = group.left != null ? evaluation.states[group.left.id].values : null;
+                for (int position = positions.nextSetBit(0); position >= 0; position = positions.nextSetBit(position + 1)) {
                     final int inputIndex = evaluation.base + position;
                     final float input = coordinateElements != null ? coordinateElements[inputIndex]
                             : evaluation.coordinates.get(node.coordinate, inputIndex);
                     final float value = values != null ? values[position] : node.constants[endpoint];
-                    memo.values[position] = outside(node, endpoint, input, value);
-                    memo.ready.set(position);
+                    state.values[position] = outside(node, endpoint, input, value);
                 }
                 continue;
             }
@@ -264,9 +277,9 @@ public final class BatchedSpline implements Sampler {
             final float width = node.locations[range + 1] - node.locations[range];
             final float leftDerivative = node.derivatives[range];
             final float rightDerivative = node.derivatives[range + 1];
-            final float[] leftValues = group.left != null ? evaluation.memo(group.left).values : null;
-            final float[] rightValues = group.right != null ? evaluation.memo(group.right).values : null;
-            for (int position = groupPositions.nextSetBit(0); position >= 0; position = groupPositions.nextSetBit(position + 1)) {
+            final float[] leftValues = group.left != null ? evaluation.states[group.left.id].values : null;
+            final float[] rightValues = group.right != null ? evaluation.states[group.right.id].values : null;
+            for (int position = positions.nextSetBit(0); position >= 0; position = positions.nextSetBit(position + 1)) {
                 final int inputIndex = evaluation.base + position;
                 final float input = coordinateElements != null ? coordinateElements[inputIndex]
                         : evaluation.coordinates.get(node.coordinate, inputIndex);
@@ -275,42 +288,9 @@ public final class BatchedSpline implements Sampler {
                 final float y2 = rightValues != null ? rightValues[position] : node.constants[range + 1];
                 final float a = leftDerivative * width - (y2 - y1);
                 final float b = -rightDerivative * width + (y2 - y1);
-                memo.values[position] = (y1 + t * (y2 - y1)) + t * (1.0F - t) * (a + t * (b - a));
-                memo.ready.set(position);
+                state.values[position] = (y1 + t * (y2 - y1)) + t * (1.0F - t) * (a + t * (b - a));
             }
         }
-    }
-
-    private static float sample(Node node, int position, Evaluation evaluation) {
-        final Memo memo = evaluation.memo(node);
-        if (memo.ready.get(position)) return memo.values[position];
-        final float result;
-        if (node.coordinate < 0) {
-            result = node.constant;
-        } else {
-            final float input = evaluation.coordinates.get(node.coordinate, evaluation.base + position);
-            final int range = findRange(node.locations, input);
-            final int endpoint = node.groups[range].extrapolationEndpoint;
-            if (endpoint >= 0) {
-                result = outside(node, endpoint, input, endpoint(node, endpoint, position, evaluation));
-            } else {
-                final float width = node.locations[range + 1] - node.locations[range];
-                final float t = (input - node.locations[range]) / width;
-                final float y1 = endpoint(node, range, position, evaluation);
-                final float y2 = endpoint(node, range + 1, position, evaluation);
-                final float a = node.derivatives[range] * width - (y2 - y1);
-                final float b = -node.derivatives[range + 1] * width + (y2 - y1);
-                result = (y1 + t * (y2 - y1)) + t * (1.0F - t) * (a + t * (b - a));
-            }
-        }
-        memo.values[position] = result;
-        memo.ready.set(position);
-        return result;
-    }
-
-    private static float endpoint(Node node, int endpoint, int position, Evaluation evaluation) {
-        final Node child = node.children[endpoint];
-        return child == null ? node.constants[endpoint] : sample(child, position, evaluation);
     }
 
     private static float outside(Node node, int endpoint, float input, float value) {
@@ -332,9 +312,18 @@ public final class BatchedSpline implements Sampler {
         return left;
     }
 
+    /**
+     * Immutable interval metadata: nonconstant endpoint dependencies are nodes, while nulls select
+     * constants from the containing Node. An outer bucket uses left as its sole dependency and
+     * extrapolationEndpoint identifies the real endpoint to extrapolate from.
+     */
     private record Group(int range, Node left, Node right, int extrapolationEndpoint) {
     }
 
+    /**
+     * Compiled spline description shared by all evaluations: knot tables, endpoint dependencies,
+     * and interval metadata. Its ID indexes both the fixed execution order and per-node scratch.
+     */
     private static final class Node {
         private final int id;
         private final int coordinate;
@@ -367,11 +356,16 @@ public final class BatchedSpline implements Sampler {
         }
     }
 
+    /**
+     * Construction-only state that deduplicates splines and coordinate functions, snapshots knot
+     * tables with extrapolation markers, and emits each node after its children.
+     */
     private static final class Builder<I extends ToFloatFunction<?>> {
         private final Function<? super I, ? extends Sampler> compiler;
         private final Map<I, Integer> coordinateIndices = new HashMap<>();
         private final ArrayList<Sampler> coordinates = new ArrayList<>();
         private final Map<Spline<I>, Node> nodes = new HashMap<>();
+        private final ArrayList<Node> executionOrder = new ArrayList<>();
 
         private Builder(Function<? super I, ? extends Sampler> compiler) {
             this.compiler = compiler;
@@ -383,52 +377,60 @@ public final class BatchedSpline implements Sampler {
             final Node node;
             switch (spline) {
                 case Spline.FixedFloatFunction<I> fixed ->
-                        node = new Node(nodes.size(), -1, fixed.value(), new float[0], new float[0], new float[0], new Node[0], 0, -1);
-                case Spline.Implementation<I> multipoint -> {
-                    final I coordinate = multipoint.locationFunction();
+                        node = new Node(executionOrder.size(), -1, fixed.value(), new float[0], new float[0], new float[0], new Node[0], 0, -1);
+                case Spline.Implementation<I>(I coordinate, float[] locations, List<Spline<I>> values, float[] derivatives) -> {
                     Integer coordinateIndex = coordinateIndices.get(coordinate);
                     if (coordinateIndex == null) {
                         coordinateIndex = coordinates.size();
                         coordinates.add(Objects.requireNonNull(compiler.apply(coordinate), "Compiled coordinate sampler"));
                         coordinateIndices.put(coordinate, coordinateIndex);
                     }
-                    final int count = multipoint.values().size();
+                    final int count = values.size();
                     final Interval inputRange = coordinate.getRange();
                     final float min = inputRange.isNaI() ? Float.NEGATIVE_INFINITY : inputRange.getMin();
                     final float max = inputRange.isNaI() ? Float.POSITIVE_INFINITY : inputRange.getMax();
-                    final boolean extendLower = min < multipoint.locations()[0];
+                    final boolean extendLower = min < locations[0];
                     // Intervals are half-open: retain extrapolation at the last real knot itself.
-                    final boolean extendUpper = max >= multipoint.locations()[count - 1];
+                    final boolean extendUpper = max >= locations[count - 1];
                     final int first = extendLower ? 1 : 0;
                     final int last = first + count - 1;
                     final int length = count + first + (extendUpper ? 1 : 0);
-                    final float[] locations = new float[length];
-                    final float[] derivatives = new float[length];
+                    final float[] locations1 = new float[length];
+                    final float[] derivatives1 = new float[length];
                     final float[] constants = new float[length];
                     final Node[] children = new Node[length];
-                    System.arraycopy(multipoint.locations(), 0, locations, first, count);
-                    System.arraycopy(multipoint.derivatives(), 0, derivatives, first, count);
+                    System.arraycopy(locations, 0, locations1, first, count);
+                    System.arraycopy(derivatives, 0, derivatives1, first, count);
                     if (extendLower) {
-                        locations[0] = min;
-                        derivatives[0] = constants[0] = Float.NaN;
+                        locations1[0] = min;
+                        derivatives1[0] = constants[0] = Float.NaN;
                     }
                     if (extendUpper) {
-                        locations[length - 1] = Math.nextUp(max);
-                        derivatives[length - 1] = constants[length - 1] = Float.NaN;
+                        locations1[length - 1] = Math.nextUp(max);
+                        derivatives1[length - 1] = constants[length - 1] = Float.NaN;
                     }
                     for (int i = 0; i < count; i++) {
-                        final Spline<I> value = multipoint.values().get(i);
-                        if (value instanceof Spline.FixedFloatFunction<I> fixed) constants[first + i] = fixed.value();
-                        else children[first + i] = compile(value);
+                        final Spline<I> value = values.get(i);
+                        if (value instanceof Spline.FixedFloatFunction<I>(float value1)) {
+                            constants[first + i] = value1;
+                        } else {
+                            children[first + i] = compile(value);
+                        }
                     }
-                    node = new Node(nodes.size(), coordinateIndex, 0.0F, locations, derivatives, constants, children, first, last);
+                    node = new Node(executionOrder.size(), coordinateIndex, 0.0F, locations, derivatives, constants, children, first, last);
                 }
             }
             nodes.put(spline, node);
+            // All children are compiled first; IDs also index the children-before-parents schedule.
+            executionOrder.add(node);
             return node;
         }
     }
 
+    /**
+     * Supplies coordinate-function values by coordinate ID and full-region point index (base + n).
+     * Implementations may expose backing arrays to bypass individual get calls.
+     */
     @FunctionalInterface
     private interface Coordinates {
         float get(int coordinate, int position);
@@ -438,6 +440,7 @@ public final class BatchedSpline implements Sampler {
         }
     }
 
+    /** Borrows caller-provided coordinate arrays for one fillPrefilled call; owns no input storage. */
     private static final class PrefilledCoordinates implements Coordinates {
         private float[][] elements;
 
@@ -452,6 +455,10 @@ public final class BatchedSpline implements Sampler {
         }
     }
 
+    /**
+     * Lazily samples each requested coordinate function over the whole region, retaining its pooled
+     * buffer across chunks and both execution passes. Closing releases all buffers it allocated.
+     */
     private static final class BatchCoordinates implements Coordinates, AutoCloseable {
         private final SamplingContext context;
         private final SamplingRegion region;
@@ -498,6 +505,10 @@ public final class BatchedSpline implements Sampler {
         }
     }
 
+    /**
+     * Adapts one spatial point to the coordinate interface. Caches each coordinate-function sample
+     * so preparation and evaluation, including different spline nodes, can reuse that input.
+     */
     private static final class SingleCoordinates implements Coordinates {
         private final SamplingContext context;
         private final Sampler[] samplers;
@@ -525,17 +536,11 @@ public final class BatchedSpline implements Sampler {
         }
     }
 
-    private static final class Memo {
-        private final float[] values;
-        private final BitSet ready;
-
-        private Memo(int capacity) {
-            this.values = new float[capacity];
-            this.ready = new BitSet(capacity);
-        }
-    }
-
-    /** Mutable scratch owned by the caller, bound to one compiled spline and used by one thread at a time. */
+    /**
+     * Caller-owned scratch bound to one compiled spline and used by one thread at a time. Retains
+     * the input adapter and evaluation buffers across calls; computed results are never cached
+     * between calls, and the borrowed input arrays are detached when each call finishes.
+     */
     public static final class Workspace {
         private final BatchedSpline owner;
         private final PrefilledCoordinates prefilledCoordinates = new PrefilledCoordinates();
@@ -543,77 +548,70 @@ public final class BatchedSpline implements Sampler {
 
         private Workspace(BatchedSpline owner) {
             this.owner = owner;
-            evaluation = new Evaluation(owner.nodeCount, owner.batchSize);
+            evaluation = new Evaluation(owner.executionOrder.length, owner.batchSize);
         }
     }
 
+    /**
+     * Execution context shared by both passes and all spline nodes: current coordinate source,
+     * chunk base, capacity, and lazily allocated per-node scratch. Advancing a chunk resets masks
+     * while retaining allocated storage for reuse.
+     */
     private static final class Evaluation {
         private Coordinates coordinates;
         private final int capacity;
-        private final BitSet selected;
-        private final Memo[] memos;
-        private final ArrayList<Frame> frames = new ArrayList<>();
+        private final NodeState[] states;
         private int base;
 
         private Evaluation(int nodeCount, int capacity) {
             this.capacity = capacity;
-            this.memos = new Memo[nodeCount];
-            this.selected = new BitSet(capacity);
+            this.states = new NodeState[nodeCount];
         }
 
-        private void begin(int base, int count) {
+        private void begin(int base) {
             this.base = base;
-            selected.clear();
-            selected.set(0, count);
-            for (Memo memo : memos) if (memo != null) memo.ready.clear();
+            for (NodeState state : states) if (state != null) state.begin();
         }
 
-        private Memo memo(Node node) {
-            Memo memo = memos[node.id];
-            if (memo == null) memos[node.id] = memo = new Memo(capacity);
-            return memo;
-        }
-
-        private Frame frame(int depth, int groupCount) {
-            if (depth == frames.size()) frames.add(new Frame(capacity));
-            final Frame frame = frames.get(depth);
-            frame.begin(groupCount);
-            return frame;
+        private NodeState state(Node node) {
+            NodeState state = states[node.id];
+            if (state == null) states[node.id] = state = new NodeState(capacity, node.groups.length);
+            return state;
         }
     }
 
-    private static final class Frame {
+    /**
+     * Scratch for one compiled spline. Preparation unions parent requests into requested and
+     * partitions them into interval masks; evaluation writes results directly to values[n].
+     * Every bit n denotes point base + n. The fixed schedule makes selected child results
+     * available before parent reads, so no per-result readiness flags are needed.
+     */
+    private static final class NodeState {
         private final int capacity;
-        private final BitSet missing;
-        private BitSet[] groups = new BitSet[0];
-        private int[] groupCounts = new int[0];
-        private int[] activeGroups = new int[0];
+        private final float[] values;
+        private final BitSet requested;
+        private final BitSet[] groups;
+        private final int[] activeGroups;
         private int activeGroupCount;
 
-        private Frame(int capacity) {
+        private NodeState(int capacity, int groupCount) {
             this.capacity = capacity;
-            this.missing = new BitSet(capacity);
+            this.values = new float[capacity];
+            this.requested = new BitSet(capacity);
+            this.groups = new BitSet[groupCount];
+            this.activeGroups = new int[groupCount];
         }
 
-        private void begin(int groupCount) {
-            for (int i = 0; i < activeGroupCount; i++) {
-                final int group = activeGroups[i];
-                groups[group].clear();
-                groupCounts[group] = 0;
-            }
-            if (groups.length < groupCount) {
-                groups = Arrays.copyOf(groups, groupCount);
-                groupCounts = Arrays.copyOf(groupCounts, groupCount);
-                activeGroups = new int[groupCount];
-            }
-            missing.clear();
+        private void begin() {
+            requested.clear();
+            for (int i = 0; i < activeGroupCount; i++) groups[activeGroups[i]].clear();
             activeGroupCount = 0;
         }
 
         private void enqueue(int group, int position) {
             BitSet positions = groups[group];
             if (positions == null) groups[group] = positions = new BitSet(capacity);
-            if (groupCounts[group]++ == 0) activeGroups[activeGroupCount++] = group;
+            if (positions.isEmpty()) activeGroups[activeGroupCount++] = group;
             positions.set(position);
         }
     }
