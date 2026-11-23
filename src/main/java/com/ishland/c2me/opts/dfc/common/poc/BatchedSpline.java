@@ -30,8 +30,8 @@ import java.util.function.Function;
  * Spline evaluation uses bounded chunks. Inputs are bucketed uniformly into intervals;
  * range-covering NaN endpoints mark outer buckets for subsequent extrapolation. Small groups
  * use scalar recursion. Shared sub-splines are memoized per position,
- * including NaN results. Interpolation arithmetic runs in separate contiguous array loops
- * suitable for JIT vectorization; this prototype does not require the incubating Vector API.
+ * including NaN results. Bucket membership uses chunk-relative bit sets; coordinate reads
+ * and result writes use those same positions without packing intermediate arrays.
  * With the SampleBuffer accessor mixin applied, coordinate reads use backing arrays and
  * completed chunks use bulk array copies. Plain JVM runs use a cached VarHandle when
  * the backing field is accessible, retaining get/set as a fallback.
@@ -157,8 +157,8 @@ public final class BatchedSpline implements Sampler {
             int base = 0;
             while (base < output.count()) {
                 final int count = Math.min(capacity, output.count() - base);
-                evaluation.begin(base);
-                evaluate(root, evaluation.positions, count, evaluation, 0);
+                evaluation.begin(base, count);
+                evaluate(root, evaluation.selected, evaluation, 0);
                 final float[] values = evaluation.memo(root).values;
                 if (outputElements != null) {
                     System.arraycopy(values, 0, outputElements, base, count);
@@ -202,15 +202,14 @@ public final class BatchedSpline implements Sampler {
         return sample(root, 0, evaluation);
     }
 
-    private void evaluate(Node node, int[] positions, int count, Evaluation evaluation, int depth) {
+    private void evaluate(Node node, BitSet positions, Evaluation evaluation, int depth) {
         final Memo memo = evaluation.memo(node);
         if (node.firstEndpoint == node.lastEndpoint && node.children[node.firstEndpoint] == null) {
             final float location = node.locations[node.firstEndpoint];
             final float derivative = node.derivatives[node.firstEndpoint];
             final float value = node.constants[node.firstEndpoint];
             final float[] coordinateElements = evaluation.coordinates.array(node.coordinate);
-            for (int i = 0; i < count; i++) {
-                final int position = positions[i];
+            for (int position = positions.nextSetBit(0); position >= 0; position = positions.nextSetBit(position + 1)) {
                 if (memo.ready.get(position)) continue;
                 final int inputIndex = evaluation.base + position;
                 final float input = coordinateElements != null ? coordinateElements[inputIndex]
@@ -221,95 +220,64 @@ public final class BatchedSpline implements Sampler {
             return;
         }
         final Frame frame = evaluation.frame(depth, node.groups.length);
-        int missingCount = 0;
-        for (int i = 0; i < count; i++) {
-            final int position = positions[i];
-            if (!memo.ready.get(position)) frame.positions[missingCount++] = position;
-        }
-        if (missingCount == 0) return;
+        frame.missing.or(positions);
+        frame.missing.andNot(memo.ready);
+        if (frame.missing.isEmpty()) return;
 
         final float[] coordinateElements = evaluation.coordinates.array(node.coordinate);
-        for (int i = 0; i < missingCount; i++) {
-            final int position = frame.positions[i];
+        for (int position = frame.missing.nextSetBit(0); position >= 0; position = frame.missing.nextSetBit(position + 1)) {
             final int inputIndex = evaluation.base + position;
             final float input = coordinateElements != null ? coordinateElements[inputIndex]
                     : evaluation.coordinates.get(node.coordinate, inputIndex);
             final int range = findRange(node.locations, input);
-            frame.inputs[i] = input;
-            frame.enqueue(range, i);
+            frame.enqueue(range, position);
         }
 
-        int blendCount = 0;
         for (int i = 0; i < frame.activeGroupCount; i++) {
             final int groupIndex = frame.activeGroups[i];
             final Group group = node.groups[groupIndex];
-            int groupCount = 0;
-            for (int slot = frame.heads[groupIndex]; slot >= 0; slot = frame.next[slot]) {
-                frame.groupSlots[groupCount] = slot;
-                frame.groupPositions[groupCount++] = frame.positions[slot];
-            }
+            final BitSet groupPositions = frame.groups[groupIndex];
+            final int groupCount = frame.groupCounts[groupIndex];
             if (groupCount < minimumGroupSize) {
-                for (int j = 0; j < groupCount; j++) {
-                    final int position = frame.groupPositions[j];
+                for (int position = groupPositions.nextSetBit(0); position >= 0; position = groupPositions.nextSetBit(position + 1)) {
                     if (group.left != null) sample(group.left, position, evaluation);
                     if (group.right != null) sample(group.right, position, evaluation);
                 }
             } else {
-                if (group.left != null) evaluate(group.left, frame.groupPositions, groupCount, evaluation, depth + 1);
-                if (group.right != null) evaluate(group.right, frame.groupPositions, groupCount, evaluation, depth + 1);
+                if (group.left != null) evaluate(group.left, groupPositions, evaluation, depth + 1);
+                if (group.right != null) evaluate(group.right, groupPositions, evaluation, depth + 1);
             }
             if (group.extrapolationEndpoint >= 0) {
                 final int endpoint = group.extrapolationEndpoint;
                 final float[] values = group.left != null ? evaluation.memo(group.left).values : null;
-                for (int j = 0; j < groupCount; j++) {
-                    final int position = frame.groupPositions[j];
+                for (int position = groupPositions.nextSetBit(0); position >= 0; position = groupPositions.nextSetBit(position + 1)) {
+                    final int inputIndex = evaluation.base + position;
+                    final float input = coordinateElements != null ? coordinateElements[inputIndex]
+                            : evaluation.coordinates.get(node.coordinate, inputIndex);
                     final float value = values != null ? values[position] : node.constants[endpoint];
-                    memo.values[position] = outside(node, endpoint, frame.inputs[frame.groupSlots[j]], value);
+                    memo.values[position] = outside(node, endpoint, input, value);
                     memo.ready.set(position);
                 }
                 continue;
             }
             final int range = group.range;
             final float width = node.locations[range + 1] - node.locations[range];
+            final float leftDerivative = node.derivatives[range];
+            final float rightDerivative = node.derivatives[range + 1];
             final float[] leftValues = group.left != null ? evaluation.memo(group.left).values : null;
             final float[] rightValues = group.right != null ? evaluation.memo(group.right).values : null;
-            for (int j = 0; j < groupCount; j++) {
-                final int position = frame.groupPositions[j];
-                final int blend = blendCount++;
-                frame.blendPositions[blend] = position;
-                frame.widths[blend] = width;
-                frame.alphas[blend] = (frame.inputs[frame.groupSlots[j]] - node.locations[range]) / width;
-                frame.leftDerivatives[blend] = node.derivatives[range];
-                frame.rightDerivatives[blend] = node.derivatives[range + 1];
-                frame.left[blend] = leftValues != null ? leftValues[position] : node.constants[range];
-                frame.right[blend] = rightValues != null ? rightValues[position] : node.constants[range + 1];
+            for (int position = groupPositions.nextSetBit(0); position >= 0; position = groupPositions.nextSetBit(position + 1)) {
+                final int inputIndex = evaluation.base + position;
+                final float input = coordinateElements != null ? coordinateElements[inputIndex]
+                        : evaluation.coordinates.get(node.coordinate, inputIndex);
+                final float t = (input - node.locations[range]) / width;
+                final float y1 = leftValues != null ? leftValues[position] : node.constants[range];
+                final float y2 = rightValues != null ? rightValues[position] : node.constants[range + 1];
+                final float a = leftDerivative * width - (y2 - y1);
+                final float b = -rightDerivative * width + (y2 - y1);
+                memo.values[position] = (y1 + t * (y2 - y1)) + t * (1.0F - t) * (a + t * (b - a));
+                memo.ready.set(position);
             }
-        }
-
-        blend(frame, blendCount);
-        for (int i = 0; i < blendCount; i++) {
-            final int position = frame.blendPositions[i];
-            memo.values[position] = frame.results[i];
-            memo.ready.set(position);
-        }
-    }
-
-    /** Kept separate from interval search, recursion, and result scattering. */
-    private static void blend(Frame frame, int count) {
-        final float[] left = frame.left;
-        final float[] right = frame.right;
-        final float[] widths = frame.widths;
-        final float[] alphas = frame.alphas;
-        final float[] leftDerivatives = frame.leftDerivatives;
-        final float[] rightDerivatives = frame.rightDerivatives;
-        final float[] results = frame.results;
-        for (int i = 0; i < count; i++) {
-            final float y1 = left[i];
-            final float y2 = right[i];
-            final float t = alphas[i];
-            final float a = leftDerivatives[i] * widths[i] - (y2 - y1);
-            final float b = -rightDerivatives[i] * widths[i] + (y2 - y1);
-            results[i] = (y1 + t * (y2 - y1)) + t * (1.0F - t) * (a + t * (b - a));
         }
     }
 
@@ -582,7 +550,7 @@ public final class BatchedSpline implements Sampler {
     private static final class Evaluation {
         private Coordinates coordinates;
         private final int capacity;
-        private final int[] positions;
+        private final BitSet selected;
         private final Memo[] memos;
         private final ArrayList<Frame> frames = new ArrayList<>();
         private int base;
@@ -590,12 +558,13 @@ public final class BatchedSpline implements Sampler {
         private Evaluation(int nodeCount, int capacity) {
             this.capacity = capacity;
             this.memos = new Memo[nodeCount];
-            this.positions = new int[capacity];
-            for (int i = 0; i < capacity; i++) positions[i] = i;
+            this.selected = new BitSet(capacity);
         }
 
-        private void begin(int base) {
+        private void begin(int base, int count) {
             this.base = base;
+            selected.clear();
+            selected.set(0, count);
             for (Memo memo : memos) if (memo != null) memo.ready.clear();
         }
 
@@ -614,41 +583,38 @@ public final class BatchedSpline implements Sampler {
     }
 
     private static final class Frame {
-        private final int[] positions, blendPositions, next, groupPositions, groupSlots;
-        private final float[] inputs, left, right, widths, alphas, leftDerivatives, rightDerivatives, results;
-        private int[] heads = new int[0];
+        private final int capacity;
+        private final BitSet missing;
+        private BitSet[] groups = new BitSet[0];
+        private int[] groupCounts = new int[0];
         private int[] activeGroups = new int[0];
         private int activeGroupCount;
 
         private Frame(int capacity) {
-            positions = new int[capacity];
-            blendPositions = new int[capacity];
-            next = new int[capacity];
-            groupPositions = new int[capacity];
-            groupSlots = new int[capacity];
-            inputs = new float[capacity];
-            left = new float[capacity];
-            right = new float[capacity];
-            widths = new float[capacity];
-            alphas = new float[capacity];
-            leftDerivatives = new float[capacity];
-            rightDerivatives = new float[capacity];
-            results = new float[capacity];
+            this.capacity = capacity;
+            this.missing = new BitSet(capacity);
         }
 
         private void begin(int groupCount) {
-            if (heads.length < groupCount) {
-                heads = new int[groupCount];
+            for (int i = 0; i < activeGroupCount; i++) {
+                final int group = activeGroups[i];
+                groups[group].clear();
+                groupCounts[group] = 0;
+            }
+            if (groups.length < groupCount) {
+                groups = Arrays.copyOf(groups, groupCount);
+                groupCounts = Arrays.copyOf(groupCounts, groupCount);
                 activeGroups = new int[groupCount];
             }
-            Arrays.fill(heads, 0, groupCount, -1);
+            missing.clear();
             activeGroupCount = 0;
         }
 
-        private void enqueue(int group, int slot) {
-            if (heads[group] < 0) activeGroups[activeGroupCount++] = group;
-            next[slot] = heads[group];
-            heads[group] = slot;
+        private void enqueue(int group, int position) {
+            BitSet positions = groups[group];
+            if (positions == null) groups[group] = positions = new BitSet(capacity);
+            if (groupCounts[group]++ == 0) activeGroups[activeGroupCount++] = group;
+            positions.set(position);
         }
     }
 }
