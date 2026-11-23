@@ -20,6 +20,8 @@ import java.util.function.Function;
 /**
  * Prototype spline sampler with uniform interval bucketing and a fixed spline execution order.
  * Construct with {@code new BatchedSpline(compileContext, densityFunction.spline())}.
+ * The root must be a {@link Spline.Implementation}; fixed endpoint values are inlined into
+ * their parent's tables, and a {@link Spline.FixedFloatFunction} root is rejected.
  *
  * <p>Coordinates are filled lazily for the entire region, as in Minecraft's batch strategy.
  * Spline evaluation uses bounded chunks. Inputs are bucketed uniformly into intervals;
@@ -81,10 +83,6 @@ public final class BatchedSpline implements Sampler {
         if (output.count() != region.getVolume()) {
             throw new IllegalArgumentException("Output size must match the sampling region");
         }
-        if (root.coordinate < 0) {
-            output.fill(root.constant);
-            return;
-        }
         try (BatchCoordinates input = new BatchCoordinates(context, region, coordinates)) {
             fillBatch(input, output, new Evaluation(executionOrder.length, Math.min(batchSize, output.count())));
         }
@@ -99,10 +97,6 @@ public final class BatchedSpline implements Sampler {
      */
     public void fillPrefilled(SampleBuffer output, float[][] coordinateInputs) {
         validatePrefilledInputs(output, coordinateInputs);
-        if (root.coordinate < 0) {
-            output.fill(root.constant);
-            return;
-        }
         fillPrefilledUnchecked(output, coordinateInputs, createWorkspace());
     }
 
@@ -115,10 +109,6 @@ public final class BatchedSpline implements Sampler {
     public void fillPrefilled(SampleBuffer output, float[][] coordinateInputs, Workspace workspace) {
         if (workspace.owner != this) throw new IllegalArgumentException("Workspace belongs to another spline");
         validatePrefilledInputs(output, coordinateInputs);
-        if (root.coordinate < 0) {
-            output.fill(root.constant);
-            return;
-        }
         fillPrefilledUnchecked(output, coordinateInputs, workspace);
     }
 
@@ -191,7 +181,6 @@ public final class BatchedSpline implements Sampler {
 
     @Override
     public float sample(SamplingContext context, int x, int y, int z) {
-        if (root.coordinate < 0) return root.constant;
         final SingleCoordinates input = new SingleCoordinates(context, coordinates, x, y, z);
         final Evaluation evaluation = new Evaluation(executionOrder.length, 1);
         evaluation.coordinates = input;
@@ -216,8 +205,7 @@ public final class BatchedSpline implements Sampler {
     }
 
     private void prepare(Node node, NodeState state, Evaluation evaluation) {
-        if (node.coordinate < 0
-                || node.firstEndpoint == node.lastEndpoint && node.children[node.firstEndpoint] == null) return;
+        if (node.firstEndpoint == node.lastEndpoint && node.children[node.firstEndpoint] == null) return;
 
         final float[] coordinateElements = evaluation.coordinates.array(node.coordinate);
         for (int position = state.requested.nextSetBit(0); position >= 0; position = state.requested.nextSetBit(position + 1)) {
@@ -237,12 +225,6 @@ public final class BatchedSpline implements Sampler {
     }
 
     private void evaluate(Node node, NodeState state, Evaluation evaluation) {
-        if (node.coordinate < 0) {
-            for (int position = state.requested.nextSetBit(0); position >= 0; position = state.requested.nextSetBit(position + 1)) {
-                state.values[position] = node.constant;
-            }
-            return;
-        }
         final float[] coordinateElements = evaluation.coordinates.array(node.coordinate);
         if (node.firstEndpoint == node.lastEndpoint && node.children[node.firstEndpoint] == null) {
             final float location = node.locations[node.firstEndpoint];
@@ -321,13 +303,13 @@ public final class BatchedSpline implements Sampler {
     }
 
     /**
-     * Compiled spline description shared by all evaluations: knot tables, endpoint dependencies,
-     * and interval metadata. Its ID indexes both the fixed execution order and per-node scratch.
+     * Compiled multipoint spline description shared by all evaluations: knot tables, inlined
+     * endpoint constants, endpoint dependencies, and interval metadata. Its ID indexes both
+     * the fixed execution order and per-node scratch.
      */
     private static final class Node {
         private final int id;
         private final int coordinate;
-        private final float constant;
         private final float[] locations;
         private final float[] derivatives;
         private final float[] constants;
@@ -335,11 +317,10 @@ public final class BatchedSpline implements Sampler {
         private final int firstEndpoint, lastEndpoint;
         private final Group[] groups;
 
-        private Node(int id, int coordinate, float constant, float[] locations, float[] derivatives,
+        private Node(int id, int coordinate, float[] locations, float[] derivatives,
                       float[] constants, Node[] children, int firstEndpoint, int lastEndpoint) {
             this.id = id;
             this.coordinate = coordinate;
-            this.constant = constant;
             this.locations = locations;
             this.derivatives = derivatives;
             this.constants = constants;
@@ -376,8 +357,8 @@ public final class BatchedSpline implements Sampler {
             if (existing != null) return existing;
             final Node node;
             switch (spline) {
-                case Spline.FixedFloatFunction<I> fixed ->
-                        node = new Node(executionOrder.size(), -1, fixed.value(), new float[0], new float[0], new float[0], new Node[0], 0, -1);
+                case Spline.FixedFloatFunction<I> ignored ->
+                        throw new IllegalArgumentException("FixedFloatFunction cannot be compiled as a spline node; constant endpoints must be inlined");
                 case Spline.Implementation<I>(I coordinate, float[] locations, List<Spline<I>> values, float[] derivatives) -> {
                     Integer coordinateIndex = coordinateIndices.get(coordinate);
                     if (coordinateIndex == null) {
@@ -417,7 +398,7 @@ public final class BatchedSpline implements Sampler {
                             children[first + i] = compile(value);
                         }
                     }
-                    node = new Node(executionOrder.size(), coordinateIndex, 0.0F, locations1, derivatives1, constants, children, first, last);
+                    node = new Node(executionOrder.size(), coordinateIndex, locations1, derivatives1, constants, children, first, last);
                 }
             }
             nodes.put(spline, node);
