@@ -18,19 +18,20 @@ import java.util.*;
 import java.util.function.Function;
 
 /**
- * Prototype spline sampler with uniform interval bucketing and a fixed spline execution order.
+ * Prototype spline sampler with NaN-tagged endpoint references and a fixed execution order.
  * Construct with {@code new BatchedSpline(compileContext, densityFunction.spline())}.
  * The root must be a {@link Spline.Implementation}; fixed endpoint values are inlined into
  * their parent's tables, and a {@link Spline.FixedFloatFunction} root is rejected.
  *
  * <p>Coordinates are filled lazily for the entire region, as in Minecraft's batch strategy.
- * Spline evaluation uses chunks of at most 64 positions. Inputs are bucketed uniformly into intervals;
- * range-covering NaN endpoints mark outer buckets for subsequent extrapolation. Construction
- * schedules children before parents. Each chunk first propagates requested positions from
- * parents to children, then evaluates that fixed schedule without recursive spline calls.
- * Shared children combine all requests and compute each position once, including NaN results.
- * Bucket membership uses chunk-relative long masks; coordinate reads and result writes use
- * those same positions without packing intermediate arrays.
+ * Spline evaluation uses chunks of at most 64 positions. Range-covering NaN endpoints mark
+ * outer intervals for extrapolation. Construction schedules children before parents. Each
+ * chunk first propagates requested positions from parents to children, storing an 8-bit
+ * left-endpoint index in a quiet NaN at each requested result slot. The evaluation pass
+ * decodes that index, loads endpoint values at the same position, and replaces the tag with
+ * the numerical result. Shared children compute each requested position once, including NaNs.
+ * Chunk-relative long masks preserve input and output positions without grouping or compaction.
+ * Each spline supports up to 256 endpoint slots, including range-covering markers.
  * With the SampleBuffer accessor mixin applied, coordinate reads use backing arrays and
  * completed chunks use bulk array copies. Plain JVM runs use a cached VarHandle when
  * the backing field is accessible, retaining get/set as a fallback.
@@ -45,6 +46,9 @@ import java.util.function.Function;
 public final class BatchedSpline implements Sampler {
 
     public static final int DEFAULT_BATCH_SIZE = Long.SIZE;
+
+    private static final int ENDPOINT_PAYLOAD_BITS = 0x7fc00000;
+    private static final int ENDPOINT_INDEX_MASK = 0xff;
 
     private final Node root;
     private final Sampler[] coordinates;
@@ -214,15 +218,18 @@ public final class BatchedSpline implements Sampler {
             final int inputIndex = evaluation.base + position;
             final float input = coordinateElements != null ? coordinateElements[inputIndex]
                     : evaluation.coordinates.get(node.coordinate, inputIndex);
-            state.enqueue(findRange(node.locations, input), position);
-        }
+            final int range = findRange(node.locations, input);
+            // This slot holds metadata until the evaluation pass overwrites it with a result.
+            state.values[position] = Float.intBitsToFloat(ENDPOINT_PAYLOAD_BITS | range);
 
-        for (int i = 0; i < state.activeGroupCount; i++) {
-            final int groupIndex = state.activeGroups[i];
-            final Group group = node.groups[groupIndex];
-            final long positions = state.groups[groupIndex];
-            if (group.left != null) evaluation.states[group.left.id].requested |= positions;
-            if (group.right != null && group.right != group.left) evaluation.states[group.right.id].requested |= positions;
+            // Outer marker intervals depend only on their adjacent real endpoint.
+            final int left = Math.max(range, node.firstEndpoint);
+            final int right = Math.min(range + 1, node.lastEndpoint);
+            final Node leftChild = node.children[left];
+            final Node rightChild = node.children[right];
+            final long bit = 1L << position;
+            if (leftChild != null) evaluation.states[leftChild.id].requested |= bit;
+            if (rightChild != null && rightChild != leftChild) evaluation.states[rightChild.id].requested |= bit;
         }
     }
 
@@ -242,41 +249,31 @@ public final class BatchedSpline implements Sampler {
             return;
         }
 
-        for (int i = 0; i < state.activeGroupCount; i++) {
-            final int groupIndex = state.activeGroups[i];
-            final Group group = node.groups[groupIndex];
-            final long positions = state.groups[groupIndex];
-            if (group.extrapolationEndpoint >= 0) {
-                final int endpoint = group.extrapolationEndpoint;
-                final float[] values = group.left != null ? evaluation.states[group.left.id].values : null;
-                for (long remaining = positions; remaining != 0L; remaining &= remaining - 1L) {
-                    final int position = Long.numberOfTrailingZeros(remaining);
-                    final int inputIndex = evaluation.base + position;
-                    final float input = coordinateElements != null ? coordinateElements[inputIndex]
-                            : evaluation.coordinates.get(node.coordinate, inputIndex);
-                    final float value = values != null ? values[position] : node.constants[endpoint];
-                    state.values[position] = outside(node, endpoint, input, value);
-                }
+        for (long remaining = state.requested; remaining != 0L; remaining &= remaining - 1L) {
+            final int position = Long.numberOfTrailingZeros(remaining);
+            // floatToIntBits would canonicalize NaNs and discard the endpoint index.
+            final int range = Float.floatToRawIntBits(state.values[position]) & ENDPOINT_INDEX_MASK;
+            final int inputIndex = evaluation.base + position;
+            final float input = coordinateElements != null ? coordinateElements[inputIndex]
+                    : evaluation.coordinates.get(node.coordinate, inputIndex);
+            final int endpoint = range < node.firstEndpoint ? node.firstEndpoint
+                    : range >= node.lastEndpoint ? node.lastEndpoint : -1;
+            if (endpoint >= 0) {
+                final float[] values = state.endpointValues[endpoint];
+                final float value = values != null ? values[position] : node.constants[endpoint];
+                state.values[position] = outside(node, endpoint, input, value);
                 continue;
             }
-            final int range = group.range;
+
             final float width = node.locations[range + 1] - node.locations[range];
-            final float leftDerivative = node.derivatives[range];
-            final float rightDerivative = node.derivatives[range + 1];
-            final float[] leftValues = group.left != null ? evaluation.states[group.left.id].values : null;
-            final float[] rightValues = group.right != null ? evaluation.states[group.right.id].values : null;
-            for (long remaining = positions; remaining != 0L; remaining &= remaining - 1L) {
-                final int position = Long.numberOfTrailingZeros(remaining);
-                final int inputIndex = evaluation.base + position;
-                final float input = coordinateElements != null ? coordinateElements[inputIndex]
-                        : evaluation.coordinates.get(node.coordinate, inputIndex);
-                final float t = (input - node.locations[range]) / width;
-                final float y1 = leftValues != null ? leftValues[position] : node.constants[range];
-                final float y2 = rightValues != null ? rightValues[position] : node.constants[range + 1];
-                final float a = leftDerivative * width - (y2 - y1);
-                final float b = -rightDerivative * width + (y2 - y1);
-                state.values[position] = (y1 + t * (y2 - y1)) + t * (1.0F - t) * (a + t * (b - a));
-            }
+            final float t = (input - node.locations[range]) / width;
+            final float[] leftValues = state.endpointValues[range];
+            final float[] rightValues = state.endpointValues[range + 1];
+            final float y1 = leftValues != null ? leftValues[position] : node.constants[range];
+            final float y2 = rightValues != null ? rightValues[position] : node.constants[range + 1];
+            final float a = node.derivatives[range] * width - (y2 - y1);
+            final float b = -node.derivatives[range + 1] * width + (y2 - y1);
+            state.values[position] = (y1 + t * (y2 - y1)) + t * (1.0F - t) * (a + t * (b - a));
         }
     }
 
@@ -300,17 +297,9 @@ public final class BatchedSpline implements Sampler {
     }
 
     /**
-     * Immutable interval metadata: nonconstant endpoint dependencies are nodes, while nulls select
-     * constants from the containing Node. An outer bucket uses left as its sole dependency and
-     * extrapolationEndpoint identifies the real endpoint to extrapolate from.
-     */
-    private record Group(int range, Node left, Node right, int extrapolationEndpoint) {
-    }
-
-    /**
-     * Compiled multipoint spline description shared by all evaluations: knot tables, inlined
-     * endpoint constants, endpoint dependencies, and interval metadata. Its ID indexes both
-     * the fixed execution order and per-node scratch.
+     * Compiled multipoint spline description shared by all evaluations. Knot tables, inlined
+     * constants, and child dependencies share endpoint indices; an interval starts at its left
+     * endpoint's index. Its ID indexes the fixed execution order and per-node scratch.
      */
     private static final class Node {
         private final int id;
@@ -320,7 +309,6 @@ public final class BatchedSpline implements Sampler {
         private final float[] constants;
         private final Node[] children;
         private final int firstEndpoint, lastEndpoint;
-        private final Group[] groups;
 
         private Node(int id, int coordinate, float[] locations, float[] derivatives,
                       float[] constants, Node[] children, int firstEndpoint, int lastEndpoint) {
@@ -332,13 +320,6 @@ public final class BatchedSpline implements Sampler {
             this.children = children;
             this.firstEndpoint = firstEndpoint;
             this.lastEndpoint = lastEndpoint;
-            this.groups = new Group[Math.max(0, locations.length - 1)];
-            for (int range = 0; range < groups.length; range++) {
-                final int endpoint = range < firstEndpoint ? firstEndpoint : range >= lastEndpoint ? lastEndpoint : -1;
-                groups[range] = endpoint >= 0
-                        ? new Group(range, children[endpoint], null, endpoint)
-                        : new Group(range, children[range], children[range + 1], -1);
-            }
         }
     }
 
@@ -381,6 +362,9 @@ public final class BatchedSpline implements Sampler {
                     final int first = extendLower ? 1 : 0;
                     final int last = first + count - 1;
                     final int length = count + first + (extendUpper ? 1 : 0);
+                    if (length > ENDPOINT_INDEX_MASK + 1) {
+                        throw new IllegalArgumentException("Spline exceeds 256 endpoint slots, including range markers, for 8-bit endpoint indices");
+                    }
                     final float[] locations1 = new float[length];
                     final float[] derivatives1 = new float[length];
                     final float[] constants = new float[length];
@@ -524,9 +508,9 @@ public final class BatchedSpline implements Sampler {
 
     /**
      * Caller-owned scratch bound to one compiled spline and used by one thread at a time. Allocates
-     * buffers for every compiled node at creation and retains them and the input adapter across calls;
-     * computed results are never cached
-     * between calls, and the borrowed input arrays are detached when each call finishes.
+     * result buffers and endpoint-array tables for every compiled node at creation, retaining them
+     * and the input adapter across calls. Computed results are never cached between calls, and the
+     * borrowed input arrays are detached when each call finishes.
      */
     public static final class Workspace {
         private final BatchedSpline owner;
@@ -553,7 +537,15 @@ public final class BatchedSpline implements Sampler {
         private Evaluation(Node[] nodes, int capacity) {
             this.capacity = capacity;
             this.states = new NodeState[nodes.length];
-            for (Node node : nodes) states[node.id] = new NodeState(capacity, node.groups.length);
+            for (Node node : nodes) states[node.id] = new NodeState(capacity, node.children.length);
+            // Bind after allocating every result array. Repeated endpoints can alias the same array.
+            for (Node node : nodes) {
+                final float[][] endpointValues = states[node.id].endpointValues;
+                for (int endpoint = 0; endpoint < node.children.length; endpoint++) {
+                    final Node child = node.children[endpoint];
+                    if (child != null) endpointValues[endpoint] = states[child.id].values;
+                }
+            }
         }
 
         private void begin(int base) {
@@ -563,34 +555,24 @@ public final class BatchedSpline implements Sampler {
     }
 
     /**
-     * Scratch for one compiled spline. Preparation unions parent requests into requested and
-     * partitions them into interval masks; evaluation writes results directly to values[n].
-     * Each selection mask fits in one long; bit n denotes point base + n, including bit 63.
-     * The fixed schedule makes selected child results
-     * available before parent reads, so no per-result readiness flags are needed.
+     * Scratch for one compiled spline. Requested bit n denotes point base + n. For general
+     * intervals, values[n] holds a qNaN endpoint-index payload after preparation and the numerical
+     * result after evaluation; pass ordering distinguishes metadata from computed NaNs.
+     * endpointValues follows knot order and aliases child result arrays, with null entries
+     * selecting node.constants. No per-interval point masks or compacted positions are needed.
      */
     private static final class NodeState {
         private final float[] values;
+        private final float[][] endpointValues;
         private long requested;
-        private final long[] groups;
-        private final int[] activeGroups;
-        private int activeGroupCount;
 
-        private NodeState(int capacity, int groupCount) {
+        private NodeState(int capacity, int endpointCount) {
             this.values = new float[capacity];
-            this.groups = new long[groupCount];
-            this.activeGroups = new int[groupCount];
+            this.endpointValues = new float[endpointCount][];
         }
 
         private void begin() {
             requested = 0L;
-            for (int i = 0; i < activeGroupCount; i++) groups[activeGroups[i]] = 0L;
-            activeGroupCount = 0;
-        }
-
-        private void enqueue(int group, int position) {
-            if (groups[group] == 0L) activeGroups[activeGroupCount++] = group;
-            groups[group] |= 1L << position;
         }
     }
 }
