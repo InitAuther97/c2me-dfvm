@@ -32,9 +32,9 @@ import java.util.function.Function;
  * the numerical result. Shared children compute each requested position once, including NaNs.
  * Chunk-relative long masks preserve input and output positions without grouping or compaction.
  * Each spline supports up to 256 endpoint slots, including range-covering markers.
- * With the SampleBuffer accessor mixin applied, coordinate reads use backing arrays and
- * completed chunks use bulk array copies. Plain JVM runs use a cached VarHandle when
- * the backing field is accessible, retaining get/set as a fallback.
+ * Coordinate reads require backing arrays exposed by the SampleBuffer accessor mixin or a
+ * cached VarHandle in plain JVM runs. Completed chunks use bulk array copies when output
+ * backing storage is available.
  *
  * <p>Compilation snapshots spline tables. Callers can retain a {@link Workspace} for repeated
  * prefilled evaluations. Otherwise, evaluation scratch is local to each call. Scratch is bounded
@@ -167,7 +167,7 @@ public final class BatchedSpline implements Sampler {
 
     /**
      * Caches reflective access to SampleBuffer storage when the Mixin accessor is unavailable.
-     * Resolution runs once; failure leaves coordinate reads and output writes using get/set.
+     * Resolution runs once; batch coordinate inputs require this handle or the Mixin accessor.
      */
     private static final class PlainBufferAccess {
         private static final VarHandle ELEMENTS = findElements();
@@ -216,8 +216,7 @@ public final class BatchedSpline implements Sampler {
         for (long remaining = state.requested; remaining != 0L; remaining &= remaining - 1L) {
             final int position = Long.numberOfTrailingZeros(remaining);
             final int inputIndex = evaluation.base + position;
-            final float input = coordinateElements != null ? coordinateElements[inputIndex]
-                    : evaluation.coordinates.get(node.coordinate, inputIndex);
+            final float input = coordinateElements[inputIndex];
             final int range = findRange(node.locations, input);
             // This slot holds metadata until the evaluation pass overwrites it with a result.
             state.values[position] = Float.intBitsToFloat(ENDPOINT_PAYLOAD_BITS | range);
@@ -242,8 +241,7 @@ public final class BatchedSpline implements Sampler {
             for (long remaining = state.requested; remaining != 0L; remaining &= remaining - 1L) {
                 final int position = Long.numberOfTrailingZeros(remaining);
                 final int inputIndex = evaluation.base + position;
-                final float input = coordinateElements != null ? coordinateElements[inputIndex]
-                        : evaluation.coordinates.get(node.coordinate, inputIndex);
+                final float input = coordinateElements[inputIndex];
                 state.values[position] = derivative == 0.0F ? value : value + derivative * (input - location);
             }
             return;
@@ -254,26 +252,26 @@ public final class BatchedSpline implements Sampler {
             // floatToIntBits would canonicalize NaNs and discard the endpoint index.
             final int range = Float.floatToRawIntBits(state.values[position]) & ENDPOINT_INDEX_MASK;
             final int inputIndex = evaluation.base + position;
-            final float input = coordinateElements != null ? coordinateElements[inputIndex]
-                    : evaluation.coordinates.get(node.coordinate, inputIndex);
+            final float input = coordinateElements[inputIndex];
             final int endpoint = range < node.firstEndpoint ? node.firstEndpoint
                     : range >= node.lastEndpoint ? node.lastEndpoint : -1;
+            float result;
             if (endpoint >= 0) {
-                final float[] values = state.endpointValues[endpoint];
-                final float value = values != null ? values[position] : node.constants[endpoint];
-                state.values[position] = outside(node, endpoint, input, value);
-                continue;
+                final Node child = node.children[endpoint];
+                final float value = child != null ? state.endpointValues[child.id][position] : node.constants[endpoint];
+                result = outside(node, endpoint, input, value);
+            } else {
+                final float width = node.locations[range + 1] - node.locations[range];
+                final float t = (input - node.locations[range]) / width;
+                final Node leftChild = node.children[range];
+                final Node rightChild = node.children[range + 1];
+                final float y1 = leftChild != null ? state.endpointValues[leftChild.id][position] : node.constants[range];
+                final float y2 = rightChild != null ? state.endpointValues[rightChild.id][position] : node.constants[range + 1];
+                final float a = node.derivatives[range] * width - (y2 - y1);
+                final float b = -node.derivatives[range + 1] * width + (y2 - y1);
+                result = (y1 + t * (y2 - y1)) + t * (1.0F - t) * (a + t * (b - a));
             }
-
-            final float width = node.locations[range + 1] - node.locations[range];
-            final float t = (input - node.locations[range]) / width;
-            final float[] leftValues = state.endpointValues[range];
-            final float[] rightValues = state.endpointValues[range + 1];
-            final float y1 = leftValues != null ? leftValues[position] : node.constants[range];
-            final float y2 = rightValues != null ? rightValues[position] : node.constants[range + 1];
-            final float a = node.derivatives[range] * width - (y2 - y1);
-            final float b = -node.derivatives[range + 1] * width + (y2 - y1);
-            state.values[position] = (y1 + t * (y2 - y1)) + t * (1.0F - t) * (a + t * (b - a));
+            state.values[position] = result;
         }
     }
 
@@ -398,26 +396,17 @@ public final class BatchedSpline implements Sampler {
     }
 
     /**
-     * Supplies coordinate-function values by coordinate ID and full-region point index (base + n).
-     * Implementations may expose backing arrays to bypass individual get calls.
+     * Supplies non-null coordinate-function arrays by coordinate ID. Elements are addressed by
+     * full-region point index (base + n); single-point sampling uses a one-element array.
      */
     @FunctionalInterface
     private interface Coordinates {
-        float get(int coordinate, int position);
-
-        default float[] array(int coordinate) {
-            return null;
-        }
+        float[] array(int coordinate);
     }
 
     /** Borrows caller-provided coordinate arrays for one fillPrefilled call; owns no input storage. */
     private static final class PrefilledCoordinates implements Coordinates {
         private float[][] elements;
-
-        @Override
-        public float get(int coordinate, int position) {
-            return elements[coordinate][position];
-        }
 
         @Override
         public float[] array(int coordinate) {
@@ -427,7 +416,8 @@ public final class BatchedSpline implements Sampler {
 
     /**
      * Lazily samples each requested coordinate function over the whole region, retaining its pooled
-     * buffer across chunks and both execution passes. Closing releases all buffers it allocated.
+     * buffer across chunks and both execution passes. Buffers must expose backing arrays; closing
+     * releases all buffers it allocated, including when setup or sampling fails.
      */
     private static final class BatchCoordinates implements Coordinates, AutoCloseable {
         private final SamplingContext context;
@@ -445,28 +435,20 @@ public final class BatchedSpline implements Sampler {
         }
 
         @Override
-        public float get(int coordinate, int position) {
-            final PooledSampleBuffer buffer = buffer(coordinate);
-            final float[] values = elements[coordinate];
-            return values != null ? values[position] : buffer.get(position);
-        }
-
-        @Override
         public float[] array(int coordinate) {
-            buffer(coordinate);
-            return elements[coordinate];
-        }
-
-        private PooledSampleBuffer buffer(int coordinate) {
-            PooledSampleBuffer buffer = buffers[coordinate];
-            if (buffer == null) {
-                buffer = context.allocateBufferFor(region);
+            float[] values = elements[coordinate];
+            if (values == null) {
+                final PooledSampleBuffer buffer = context.allocateBufferFor(region);
                 // Register before fill so exceptional exits also release the allocation.
                 buffers[coordinate] = buffer;
-                elements[coordinate] = backingArray(buffer);
+                values = backingArray(buffer);
+                if (values == null) {
+                    throw new IllegalStateException("Coordinate sampling requires direct SampleBuffer array access");
+                }
                 samplers[coordinate].fill(context, buffer, region);
+                elements[coordinate] = values;
             }
-            return buffer;
+            return values;
         }
 
         @Override
@@ -477,38 +459,37 @@ public final class BatchedSpline implements Sampler {
 
     /**
      * Adapts one spatial point to the coordinate interface. Caches each coordinate-function sample
-     * so preparation and evaluation, including different spline nodes, can reuse that input.
+     * in a one-element array for reuse by preparation, evaluation, and different spline nodes.
      */
     private static final class SingleCoordinates implements Coordinates {
         private final SamplingContext context;
         private final Sampler[] samplers;
-        private final float[] values;
-        private final boolean[] ready;
+        private final float[][] elements;
         private final int x, y, z;
 
         private SingleCoordinates(SamplingContext context, Sampler[] samplers, int x, int y, int z) {
             this.context = context;
             this.samplers = samplers;
-            this.values = new float[samplers.length];
-            this.ready = new boolean[samplers.length];
+            this.elements = new float[samplers.length][];
             this.x = x;
             this.y = y;
             this.z = z;
         }
 
         @Override
-        public float get(int coordinate, int position) {
-            if (!ready[coordinate]) {
-                values[coordinate] = samplers[coordinate].sample(context, x, y, z);
-                ready[coordinate] = true;
+        public float[] array(int coordinate) {
+            float[] values = elements[coordinate];
+            if (values == null) {
+                values = new float[]{samplers[coordinate].sample(context, x, y, z)};
+                elements[coordinate] = values;
             }
-            return values[coordinate];
+            return values;
         }
     }
 
     /**
      * Caller-owned scratch bound to one compiled spline and used by one thread at a time. Allocates
-     * result buffers and endpoint-array tables for every compiled node at creation, retaining them
+     * result buffers for every compiled node and one shared result-array table, retaining them
      * and the input adapter across calls. Computed results are never cached between calls, and the
      * borrowed input arrays are detached when each call finishes.
      */
@@ -537,14 +518,12 @@ public final class BatchedSpline implements Sampler {
         private Evaluation(Node[] nodes, int capacity) {
             this.capacity = capacity;
             this.states = new NodeState[nodes.length];
-            for (Node node : nodes) states[node.id] = new NodeState(capacity, node.children.length);
-            // Bind after allocating every result array. Repeated endpoints can alias the same array.
+            // All states share this lookup table; its references are fixed after construction.
+            final float[][] endpointValues = new float[nodes.length][];
             for (Node node : nodes) {
-                final float[][] endpointValues = states[node.id].endpointValues;
-                for (int endpoint = 0; endpoint < node.children.length; endpoint++) {
-                    final Node child = node.children[endpoint];
-                    if (child != null) endpointValues[endpoint] = states[child.id].values;
-                }
+                final NodeState state = new NodeState(capacity, endpointValues);
+                states[node.id] = state;
+                endpointValues[node.id] = state.values;
             }
         }
 
@@ -558,17 +537,18 @@ public final class BatchedSpline implements Sampler {
      * Scratch for one compiled spline. Requested bit n denotes point base + n. For general
      * intervals, values[n] holds a qNaN endpoint-index payload after preparation and the numerical
      * result after evaluation; pass ordering distinguishes metadata from computed NaNs.
-     * endpointValues follows knot order and aliases child result arrays, with null entries
-     * selecting node.constants. No per-interval point masks or compacted positions are needed.
+     * endpointValues is shared by all states in this evaluation and indexed by child node ID.
+     * Null child references select node.constants. No per-interval point masks or compacted
+     * positions are needed.
      */
     private static final class NodeState {
         private final float[] values;
         private final float[][] endpointValues;
         private long requested;
 
-        private NodeState(int capacity, int endpointCount) {
+        private NodeState(int capacity, float[][] endpointValues) {
             this.values = new float[capacity];
-            this.endpointValues = new float[endpointCount][];
+            this.endpointValues = endpointValues;
         }
 
         private void begin() {
