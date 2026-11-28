@@ -15,7 +15,7 @@ import com.ishland.c2me.opts.dfc.common.ir.type.util.TypeUtil;
 import com.ishland.flowsched.util.Assertions;
 
 /// Raises one floating-point value operand to the instance's fixed power.
-/// SQUARE and CUBE are the tree-to-HIR targets of the corresponding unary
+/// SQUARE and CUBE are the DF-to-HIR targets of the corresponding unary
 /// density operators. The operand determines whether the result is f32 or f64.
 /// Evaluation uses left-associated multiplication in that precision:
 /// SQUARE is x * x, and CUBE is (x * x) * x, without Math.pow conversion.

@@ -12,14 +12,13 @@ import com.ishland.c2me.opts.dfc.common.ir.type.mir.FloatType;
 /// tree shape is preserved, children are value operand ids and scalar
 /// parameters are copied verbatim. Every tree node produces an f32.
 ///
-/// Tree nodes are an intermediate form only: {@link #lowerToHigh} will
-/// rewrite them into high tier IR.
+/// These nodes are retained for now. The planned density-function frontend
+/// constructs HIR directly rather than passing through this representation.
 public interface TreeIRNode extends IrNode {
 
-    /// Rewrites this node, and its not yet lowered children, into high tier
-    /// IR.
+    /// Retained placeholder hook; direct density-function lowering does not use it.
     default void lowerToHigh(IrGraph graph, int id, Canonicalizer canonicalizer) {
-        // TODO: lower tree nodes into high tier IR
+        // Legacy tree lowering remains unimplemented.
     }
 
     @Override
