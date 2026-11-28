@@ -99,7 +99,7 @@ public final class BatchedSplineBenchmark {
             batched = new BatchedSpline(spline, coordinate -> {
                 compiledInputs.add(coordinate.values);
                 return coordinate;
-            }); // 1024 per batch
+            }); // 64 per batch
             workspace = batched.createWorkspace();
             batchedInputs = compiledInputs.toArray(float[][]::new);
 
