@@ -25,14 +25,15 @@ import java.util.function.Function;
  * their parent's tables, and a {@link Spline.FixedFloatFunction} root is rejected.
  *
  * <p>Coordinates are filled lazily for the entire region, as in Minecraft's batch strategy.
- * Spline evaluation uses chunks of at most 64 positions. Range-covering NaN endpoints mark
- * outer intervals for extrapolation. Construction schedules children before parents to minimize
- * peak live spline results. Each chunk first propagates requested positions from parents to
- * children and records an 8-bit left-endpoint index for each requested point. The evaluation pass
- * loads endpoint values at the same position and writes each result into a reusable 64-float
- * slot. Shared children compute each requested position once, including NaNs.
+ * Spline evaluation uses chunks of at most 64 positions. A synthetic lower knot marks lower
+ * extrapolation when needed. The last real knot marks upper extrapolation. Construction schedules
+ * children before parents to minimize peak live spline results. Each chunk first propagates
+ * requested positions from parents to children and records an 8-bit left-endpoint index for each
+ * requested point. The evaluation pass loads endpoint values at the same position and writes
+ * each result into a reusable 64-float slot. Shared children compute each requested position
+ * once, including NaNs.
  * Chunk-relative long masks preserve input and output positions without grouping or compaction.
- * Each spline supports up to 256 endpoint slots, including range-covering markers.
+ * Each spline supports up to 256 endpoint slots, including the optional lower marker.
  * Coordinate reads require backing arrays exposed by the SampleBuffer accessor mixin or a
  * cached VarHandle in plain JVM runs. Completed chunks use bulk array copies when output
  * backing storage is available.
@@ -261,7 +262,7 @@ public final class BatchedSpline implements Sampler {
             final int range = findRange(node.locations, input);
             evaluation.endpointIndices[endpointOffset + position] = (byte) range;
 
-            // Outer marker intervals depend only on their adjacent real endpoint.
+            // Extrapolation depends only on the first or last real knot.
             final int left = Math.max(range, node.firstEndpoint);
             final int right = Math.min(range + 1, node.lastEndpoint);
             final Node leftChild = node.children[left];
@@ -282,7 +283,7 @@ public final class BatchedSpline implements Sampler {
             final int inputIndex = evaluation.base + position;
             final float input = coordinateElements[inputIndex];
             final int endpoint = range < node.firstEndpoint ? node.firstEndpoint
-                    : range >= node.lastEndpoint ? node.lastEndpoint : -1;
+                    : range == node.lastEndpoint ? node.lastEndpoint : -1;
             float result;
             if (endpoint >= 0) {
                 final Node child = node.children[endpoint];
@@ -309,9 +310,9 @@ public final class BatchedSpline implements Sampler {
         return derivative == 0.0F ? value : value + derivative * (input - node.locations[endpoint]);
     }
 
-    /** Fixed-trip predecessor search over intervals; construction covers the coordinate range. */
+    /** Fixed-trip predecessor search including the last knot's extrapolation bucket. */
     private static int findRange(float[] locations, float input) {
-        int left = 0, right = Math.max(0, locations.length - 2);
+        int left = 0, right = locations.length - 1;
         final int loopTrip = 32 - Integer.numberOfLeadingZeros(right);
         for (int i = 0; i < loopTrip; i++) {
             final int middle = (left + right + 1) >>> 1;
@@ -339,7 +340,7 @@ public final class BatchedSpline implements Sampler {
         private int resultOffset;
 
         private Node(int id, int coordinate, float[] locations, float[] derivatives,
-                      float[] constants, Node[] children, int firstEndpoint, int lastEndpoint) {
+                      float[] constants, Node[] children, int firstEndpoint) {
             this.id = id;
             this.coordinate = coordinate;
             this.locations = locations;
@@ -347,13 +348,13 @@ public final class BatchedSpline implements Sampler {
             this.constants = constants;
             this.children = children;
             this.firstEndpoint = firstEndpoint;
-            this.lastEndpoint = lastEndpoint;
+            this.lastEndpoint = locations.length - 1;
         }
     }
 
     /**
      * Construction-only state that deduplicates splines and coordinate functions, snapshots knot
-     * tables with extrapolation markers, and numbers each node after its children.
+     * tables with optional lower extrapolation markers, and numbers each node after its children.
      */
     private static final class Builder<I extends ToFloatFunction<?>> {
         private final Function<? super I, ? extends Sampler> compiler;
@@ -383,15 +384,11 @@ public final class BatchedSpline implements Sampler {
                     final int count = values.size();
                     final Interval inputRange = coordinate.getRange();
                     final float min = inputRange.isNaI() ? Float.NEGATIVE_INFINITY : inputRange.getMin();
-                    final float max = inputRange.isNaI() ? Float.POSITIVE_INFINITY : inputRange.getMax();
                     final boolean extendLower = min < locations[0];
-                    // Intervals are half-open: retain extrapolation at the last real knot itself.
-                    final boolean extendUpper = max >= locations[count - 1];
                     final int first = extendLower ? 1 : 0;
-                    final int last = first + count - 1;
-                    final int length = count + first + (extendUpper ? 1 : 0);
+                    final int length = count + first;
                     if (length > MAX_ENDPOINTS) {
-                        throw new IllegalArgumentException("Spline exceeds 256 endpoint slots, including range markers, for 8-bit endpoint indices");
+                        throw new IllegalArgumentException("Spline exceeds 256 endpoint slots, including the optional lower marker");
                     }
                     final float[] locations1 = new float[length];
                     final float[] derivatives1 = new float[length];
@@ -403,10 +400,6 @@ public final class BatchedSpline implements Sampler {
                         locations1[0] = min;
                         derivatives1[0] = constants[0] = Float.NaN;
                     }
-                    if (extendUpper) {
-                        locations1[length - 1] = Math.nextUp(max);
-                        derivatives1[length - 1] = constants[length - 1] = Float.NaN;
-                    }
                     for (int i = 0; i < count; i++) {
                         final Spline<I> value = values.get(i);
                         if (value instanceof Spline.FixedFloatFunction<I>(float value1)) {
@@ -415,7 +408,7 @@ public final class BatchedSpline implements Sampler {
                             children[first + i] = compile(value);
                         }
                     }
-                    node = new Node(compiledNodes.size(), coordinateIndex, locations1, derivatives1, constants, children, first, last);
+                    node = new Node(compiledNodes.size(), coordinateIndex, locations1, derivatives1, constants, children, first);
                 }
             }
             nodes.put(spline, node);
