@@ -64,10 +64,13 @@ public class RPAScheduler {
 
     /// Public interface of scheduler.
     /// scheduling\[idx\] is the i-th instruction to execute.
-    public static void schedule(BigInteger[] operands, int result, int[] scheduling) {
+    /// Returns the peak number of live registers in the emitted schedule.
+    public static int schedule(BigInteger[] operands, int result, int[] scheduling) {
         Assertions.assertTrue(operands.length == scheduling.length && result < scheduling.length && result >= 0);
         var state = schedule(operands, BigInteger.ZERO.setBit(result));
+        final int peak = state.peak;
         for (int i = 0; i < scheduling.length; i++, state = state.next)
             scheduling[i] = state.node;
+        return peak;
     }
 }

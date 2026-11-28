@@ -57,7 +57,7 @@ public final class BenchmarkRunner {
         }
 
         public static Config defaults() {
-            return new Config(Path.of("."), 10, 5, Duration.ofSeconds(2), Duration.ofSeconds(2), 16);
+            return new Config(Path.of("."), 10, 5, Duration.ofSeconds(2), Duration.ofSeconds(2), 256);
         }
 
         public static Config fromSystemProperties() {
@@ -149,7 +149,7 @@ public final class BenchmarkRunner {
                         config.warmupIterationTime, config.operationsPerBatch, counters, logger);
             }
             try {
-                PROFILER.execute("start,event=cpu");
+                PROFILER.execute("start,event=alloc");
             } catch (IOException e) {
                 throw new UncheckedIOException(e);
             }
@@ -158,7 +158,7 @@ public final class BenchmarkRunner {
                         config.measurementIterationTime, config.operationsPerBatch, counters, logger));
             }
             try {
-                String result = PROFILER.execute("dump,flat=25");
+                String result = PROFILER.execute("dump,traces=25");
                 Files.writeString(config.reportDir.resolve(benchmark.name), result);
                 PROFILER.stop();
             } catch (IOException e) {

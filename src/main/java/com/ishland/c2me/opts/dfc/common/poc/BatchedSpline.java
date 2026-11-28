@@ -1,6 +1,7 @@
 package com.ishland.c2me.opts.dfc.common.poc;
 
 import com.ishland.c2me.opts.dfc.mixin.accessor.SampleBufferAccessor;
+import jdk.incubator.vector.*;
 import net.minecraft.util.function.ToFloatFunction;
 import net.minecraft.util.math.Interval;
 import net.minecraft.util.math.Spline;
@@ -34,6 +35,9 @@ import java.util.function.Function;
  * once, including NaNs.
  * Chunk-relative long masks preserve input and output positions without grouping or compaction.
  * Each spline supports up to 256 endpoint slots, including the optional lower marker.
+ * The compiled graph supports up to 65,535 nodes and 64 result slots. Endpoint tables store
+ * non-NaN constants and quiet NaNs carrying a 16-bit child ID and a 6-bit result slot.
+ * ID 65,535 marks the synthetic lower knot.
  * Coordinate reads require backing arrays exposed by the SampleBuffer accessor mixin or a
  * cached VarHandle in plain JVM runs. Completed chunks use bulk array copies when output
  * backing storage is available.
@@ -50,6 +54,17 @@ public final class BatchedSpline implements Sampler {
     public static final int DEFAULT_BATCH_SIZE = Long.SIZE;
 
     private static final int MAX_ENDPOINTS = 1 << Byte.SIZE;
+    private static final int NODE_ID_MASK = 0xffff;
+    private static final int LOWER_MARKER_ID = NODE_ID_MASK;
+    private static final int MAX_NODES = LOWER_MARKER_ID;
+    private static final int MAX_RESULT_SLOTS = 1 << 6;
+    private static final int RESULT_SLOT_MASK = MAX_RESULT_SLOTS - 1;
+    private static final int QUIET_NAN_BITS = 0x7fc00000;
+
+    private static final VectorSpecies<Float> PREPARE_SPECIES = FloatVector.SPECIES_256;
+    private static final VectorSpecies<Integer> PREPARE_INT_SPECIES = IntVector.SPECIES_256;
+    private static final IntVector PREPARE_LANE_BITS = IntVector.broadcast(PREPARE_INT_SPECIES, 1)
+            .lanewise(VectorOperators.LSHL, IntVector.zero(PREPARE_INT_SPECIES).addIndex(1));
 
     private final Node root;
     private final Sampler[] coordinates;
@@ -85,6 +100,20 @@ public final class BatchedSpline implements Sampler {
         this.batchSize = batchSize;
     }
 
+    private static float encodeEndpoint(int id, int slot) {
+        return Float.intBitsToFloat(QUIET_NAN_BITS | (slot << Short.SIZE) | id);
+    }
+
+    private static int childId(float endpoint) {
+        if (!Float.isNaN(endpoint)) return -1;
+        final int id = Float.floatToRawIntBits(endpoint) & NODE_ID_MASK;
+        return id == LOWER_MARKER_ID ? -1 : id;
+    }
+
+    private static int slotOffset(int slot) {
+        return slot * Long.SIZE;
+    }
+
     /** Schedules the DAG and assigns result slots, reusing operands after their last use. */
     private static int schedule(List<Node> nodes, Node root, Node[] executionOrder) {
         final int nodeCount = nodes.size();
@@ -92,37 +121,41 @@ public final class BatchedSpline implements Sampler {
         final int[] remainingUses = new int[nodeCount];
         for (Node node : nodes) {
             BigInteger inputs = BigInteger.ZERO;
-            for (Node child : node.children) {
-                if (child != null) {
-                    inputs = inputs.setBit(child.id);
-                    remainingUses[child.id]++;
+            for (float endpoint : node.endpointValues) {
+                final int child = childId(endpoint);
+                if (child >= 0) {
+                    inputs = inputs.setBit(child);
+                    remainingUses[child]++;
                 }
+            }
+            if (inputs.bitCount() > MAX_RESULT_SLOTS) {
+                throw new IllegalArgumentException("Spline node needs more than " + MAX_RESULT_SLOTS + " child result slots");
             }
             operands[node.id] = inputs;
         }
 
         final int[] order = new int[nodeCount];
-        RPAScheduler.schedule(operands, root.id, order);
-        final int[] freeOffsets = new int[nodeCount];
-        int freeCount = 0;
-        int storageLength = 0;
+        final int slotCount = RPAScheduler.schedule(operands, root.id, order);
+        if (slotCount > MAX_RESULT_SLOTS) {
+            throw new IllegalArgumentException("Spline needs " + slotCount + " result slots, exceeding " + MAX_RESULT_SLOTS);
+        }
+        long freeSlots = -1L >>> (Long.SIZE - slotCount);
         for (int i = 0; i < order.length; i++) {
             final Node node = nodes.get(order[i]);
             executionOrder[i] = node;
             // Evaluation reads the endpoints for each position before writing that position.
-            for (Node child : node.children) {
-                if (child != null && --remainingUses[child.id] == 0) {
-                    freeOffsets[freeCount++] = child.resultOffset;
+            for (int j = 0; j < node.endpointValues.length; j++) {
+                final int child = childId(node.endpointValues[j]);
+                if (child >= 0) {
+                    final int slot = nodes.get(child).resultSlot;
+                    node.endpointValues[j] = encodeEndpoint(child, slot);
+                    if (--remainingUses[child] == 0) freeSlots |= 1L << slot;
                 }
             }
-            if (freeCount == 0) {
-                node.resultOffset = storageLength;
-                storageLength = Math.addExact(storageLength, Long.SIZE);
-            } else {
-                node.resultOffset = freeOffsets[--freeCount];
-            }
+            node.resultSlot = Long.numberOfTrailingZeros(freeSlots);
+            freeSlots &= freeSlots - 1L;
         }
-        return storageLength;
+        return slotCount * Long.SIZE;
     }
 
     @Override
@@ -182,6 +215,7 @@ public final class BatchedSpline implements Sampler {
     private void fillBatch(Coordinates input, SampleBuffer output, Evaluation evaluation) {
         final int capacity = Math.min(evaluation.capacity, output.count());
         final float[] outputElements = backingArray(output);
+        final int resultOffset = slotOffset(root.resultSlot);
         evaluation.coordinates = input;
         try {
             int base = 0;
@@ -190,11 +224,8 @@ public final class BatchedSpline implements Sampler {
                 evaluation.begin(base);
                 execute(evaluation, count);
                 final float[] values = evaluation.values;
-                if (outputElements != null) {
-                    System.arraycopy(values, root.resultOffset, outputElements, base, count);
-                } else {
-                    for (int i = 0; i < count; i++) output.set(base + i, values[root.resultOffset + i]);
-                }
+                assert outputElements != null;
+                System.arraycopy(values, resultOffset, outputElements, base, count);
                 base += count;
             }
         } finally {
@@ -233,7 +264,7 @@ public final class BatchedSpline implements Sampler {
         evaluation.coordinates = input;
         evaluation.begin(0);
         execute(evaluation, 1);
-        return evaluation.values[root.resultOffset];
+        return evaluation.values[slotOffset(root.resultSlot)];
     }
 
     private void execute(Evaluation evaluation, int count) {
@@ -254,29 +285,61 @@ public final class BatchedSpline implements Sampler {
 
     private void prepare(Node node, Evaluation evaluation, long requested) {
         final float[] coordinateElements = evaluation.coordinates.array(node.coordinate);
-        final int endpointOffset = node.id * evaluation.capacity;
-        for (long remaining = requested; remaining != 0L; remaining &= remaining - 1L) {
-            final int position = Long.numberOfTrailingZeros(remaining);
-            final int inputIndex = evaluation.base + position;
-            final float input = coordinateElements[inputIndex];
-            final int range = findRange(node.locations, input);
-            evaluation.endpointIndices[endpointOffset + position] = (byte) range;
+        final int endpointOffset = node.id * Long.SIZE;
+        final int laneCount = PREPARE_INT_SPECIES.length();
+        final long groupMask = (1L << laneCount) - 1L;
+        final int loopTrip = Integer.SIZE - Integer.numberOfLeadingZeros(node.lastEndpoint);
+        final IntVector firstKnot = IntVector.zero(PREPARE_INT_SPECIES);
+        final IntVector lastKnot = IntVector.broadcast(PREPARE_INT_SPECIES, node.lastEndpoint);
 
-            // Extrapolation depends only on the first or last real knot.
-            final int left = Math.max(range, node.firstEndpoint);
-            final int right = Math.min(range + 1, node.lastEndpoint);
-            final Node leftChild = node.children[left];
-            final Node rightChild = node.children[right];
-            final long bit = 1L << position;
-            if (leftChild != null) evaluation.requested[leftChild.id] |= bit;
-            if (rightChild != null && rightChild != leftChild) evaluation.requested[rightChild.id] |= bit;
+        int groupBase = 0;
+        for (long remaining = requested; remaining != 0L; remaining >>>= laneCount, groupBase += laneCount) {
+            final int groupRequests = (int) (remaining & groupMask);
+            if (groupRequests == 0) continue;
+
+            // Expand the request bits with lane comparisons to avoid the AVX2 fromLong fallback.
+            final VectorMask<Float> active = PREPARE_LANE_BITS.and(groupRequests)
+                    .compare(VectorOperators.NE, 0).cast(PREPARE_SPECIES);
+            final FloatVector inputs = FloatVector.fromArray(PREPARE_SPECIES, coordinateElements,
+                    evaluation.base + groupBase, active);
+
+            IntVector left = firstKnot;
+            IntVector right = lastKnot;
+            for (int i = 0; i < loopTrip; i++) {
+                final IntVector middle = left.add(right).add(1).lanewise(VectorOperators.LSHR, 1);
+                final FloatVector locations = FloatVector.fromArray(PREPARE_SPECIES, node.locations,
+                        0, middle.toArray(), 0, active);
+                final VectorMask<Integer> goLeft = inputs.compare(VectorOperators.LT, locations).cast(PREPARE_INT_SPECIES);
+                right = right.blend(middle.sub(1), goLeft);
+                left = middle.blend(left, goLeft);
+            }
+            final ByteVector ranges = (ByteVector) left.convertShape(VectorOperators.I2B, ByteVector.SPECIES_64, 0);
+            final int rangeOffset = endpointOffset + groupBase;
+            // Each eight-byte group fits in its node's 64-byte row, including a short batch.
+            ranges.intoArray(evaluation.endpointIndices, rangeOffset);
+
+            for (int lanes = groupRequests; lanes != 0; lanes &= lanes - 1) {
+                final int lane = Integer.numberOfTrailingZeros(lanes);
+                final int position = groupBase + lane;
+                final int range = Byte.toUnsignedInt(evaluation.endpointIndices[rangeOffset + lane]);
+
+                // Extrapolation depends only on the first or last real knot.
+                final int leftEndpoint = Math.max(range, node.firstEndpoint);
+                final int rightEndpoint = Math.min(range + 1, node.lastEndpoint);
+                final int leftChild = childId(node.endpointValues[leftEndpoint]);
+                final int rightChild = childId(node.endpointValues[rightEndpoint]);
+                final long bit = 1L << position;
+                if (leftChild >= 0) evaluation.requested[leftChild] |= bit;
+                if (rightChild >= 0 && rightChild != leftChild) evaluation.requested[rightChild] |= bit;
+            }
         }
     }
 
     private void evaluate(Node node, Evaluation evaluation, long requested) {
         final float[] coordinateElements = evaluation.coordinates.array(node.coordinate);
         final float[] values = evaluation.values;
-        final int endpointOffset = node.id * evaluation.capacity;
+        final int endpointOffset = node.id * Long.SIZE;
+        final int resultOffset = slotOffset(node.resultSlot);
         for (long remaining = requested; remaining != 0L; remaining &= remaining - 1L) {
             final int position = Long.numberOfTrailingZeros(remaining);
             final int range = Byte.toUnsignedInt(evaluation.endpointIndices[endpointOffset + position]);
@@ -286,22 +349,26 @@ public final class BatchedSpline implements Sampler {
                     : range == node.lastEndpoint ? node.lastEndpoint : -1;
             float result;
             if (endpoint >= 0) {
-                final Node child = node.children[endpoint];
-                final float value = child != null ? values[child.resultOffset + position] : node.constants[endpoint];
+                final float value = loadEndpoint(node.endpointValues[endpoint], values, position);
                 result = outside(node, endpoint, input, value);
             } else {
                 final float width = node.locations[range + 1] - node.locations[range];
                 final float t = (input - node.locations[range]) / width;
-                final Node leftChild = node.children[range];
-                final Node rightChild = node.children[range + 1];
-                final float y1 = leftChild != null ? values[leftChild.resultOffset + position] : node.constants[range];
-                final float y2 = rightChild != null ? values[rightChild.resultOffset + position] : node.constants[range + 1];
+                final float y1 = loadEndpoint(node.endpointValues[range], values, position);
+                final float y2 = loadEndpoint(node.endpointValues[range + 1], values, position);
                 final float a = node.derivatives[range] * width - (y2 - y1);
                 final float b = -node.derivatives[range + 1] * width + (y2 - y1);
                 result = (y1 + t * (y2 - y1)) + t * (1.0F - t) * (a + t * (b - a));
             }
-            values[node.resultOffset + position] = result;
+            values[resultOffset + position] = result;
         }
+    }
+
+    private static float loadEndpoint(float endpoint, float[] values, int position) {
+        if (!Float.isNaN(endpoint)) return endpoint;
+        // Callers select real knots, so every NaN here has an assigned child slot.
+        final int slot = (Float.floatToRawIntBits(endpoint) >>> Short.SIZE) & RESULT_SLOT_MASK;
+        return values[slotOffset(slot) + position];
     }
 
     private static float outside(Node node, int endpoint, float input, float value) {
@@ -310,43 +377,28 @@ public final class BatchedSpline implements Sampler {
         return derivative == 0.0F ? value : value + derivative * (input - node.locations[endpoint]);
     }
 
-    /** Fixed-trip predecessor search including the last knot's extrapolation bucket. */
-    private static int findRange(float[] locations, float input) {
-        int left = 0, right = locations.length - 1;
-        final int loopTrip = 32 - Integer.numberOfLeadingZeros(right);
-        for (int i = 0; i < loopTrip; i++) {
-            final int middle = (left + right + 1) >>> 1;
-            final int mask = input < locations[middle] ? -1 : 0;
-            right ^= (right ^ (middle - 1)) & mask;
-            left ^= (left ^ middle) & ~mask;
-        }
-        return left;
-    }
-
     /**
-     * Compiled multipoint spline description shared by all evaluations. Knot tables, inlined
-     * constants, and child dependencies share endpoint indices; an interval starts at its left
-     * endpoint's index. Its ID indexes classification scratch, and the scheduler assigns
-     * its offset into the shared result array during construction.
+     * Compiled multipoint spline description shared by all evaluations. The location, derivative,
+     * and value tables share endpoint indices. The value table holds constants and quiet NaNs
+     * encoding child references. The node ID indexes classification scratch. The scheduler
+     * assigns the node's result slot during construction.
      */
     private static final class Node {
         private final int id;
         private final int coordinate;
         private final float[] locations;
         private final float[] derivatives;
-        private final float[] constants;
-        private final Node[] children;
+        private final float[] endpointValues;
         private final int firstEndpoint, lastEndpoint;
-        private int resultOffset;
+        private int resultSlot;
 
         private Node(int id, int coordinate, float[] locations, float[] derivatives,
-                      float[] constants, Node[] children, int firstEndpoint) {
+                     float[] endpointValues, int firstEndpoint) {
             this.id = id;
             this.coordinate = coordinate;
             this.locations = locations;
             this.derivatives = derivatives;
-            this.constants = constants;
-            this.children = children;
+            this.endpointValues = endpointValues;
             this.firstEndpoint = firstEndpoint;
             this.lastEndpoint = locations.length - 1;
         }
@@ -392,23 +444,28 @@ public final class BatchedSpline implements Sampler {
                     }
                     final float[] locations1 = new float[length];
                     final float[] derivatives1 = new float[length];
-                    final float[] constants = new float[length];
-                    final Node[] children = new Node[length];
+                    final float[] endpointValues = new float[length];
                     System.arraycopy(locations, 0, locations1, first, count);
                     System.arraycopy(derivatives, 0, derivatives1, first, count);
                     if (extendLower) {
                         locations1[0] = min;
-                        derivatives1[0] = constants[0] = Float.NaN;
+                        derivatives1[0] = Float.NaN;
+                        endpointValues[0] = encodeEndpoint(LOWER_MARKER_ID, 0);
                     }
                     for (int i = 0; i < count; i++) {
                         final Spline<I> value = values.get(i);
                         if (value instanceof Spline.FixedFloatFunction<I>(float value1)) {
-                            constants[first + i] = value1;
+                            endpointValues[first + i] = value1;
                         } else {
-                            children[first + i] = compile(value);
+                            // The scheduler fills in the slot after assigning the child.
+                            endpointValues[first + i] = encodeEndpoint(compile(value).id, 0);
                         }
                     }
-                    node = new Node(compiledNodes.size(), coordinateIndex, locations1, derivatives1, constants, children, first);
+                    final int id = compiledNodes.size();
+                    if (id >= MAX_NODES) {
+                        throw new IllegalArgumentException("Spline exceeds " + MAX_NODES + " compiled nodes");
+                    }
+                    node = new Node(id, coordinateIndex, locations1, derivatives1, endpointValues, first);
                 }
             }
             nodes.put(spline, node);
@@ -527,8 +584,8 @@ public final class BatchedSpline implements Sampler {
     }
 
     /**
-     * Execution context shared by both passes. Each node has a request mask and a row of
-     * endpoint indices. Only live numerical results occupy the reusable slots in values.
+     * Execution context shared by both passes. Each node has a request mask and a 64-byte row
+     * of endpoint indices. Only live numerical results occupy the reusable slots in values.
      * Advancing a chunk resets masks. Both passes overwrite every requested position.
      */
     private static final class Evaluation {
@@ -542,7 +599,7 @@ public final class BatchedSpline implements Sampler {
         private Evaluation(BatchedSpline owner, int capacity) {
             this.capacity = capacity;
             this.requested = new long[owner.executionOrder.length];
-            this.endpointIndices = new byte[Math.multiplyExact(requested.length, capacity)];
+            this.endpointIndices = new byte[Math.multiplyExact(requested.length, Long.SIZE)];
             this.values = new float[owner.resultStorageLength];
         }
 

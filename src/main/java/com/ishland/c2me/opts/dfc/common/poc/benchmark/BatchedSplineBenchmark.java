@@ -45,12 +45,12 @@ public final class BatchedSplineBenchmark {
             workload.setup();
             LOGGER.info("Prefilled region: {}", workload.region);
             return List.of(
-                    new BenchmarkRunner.Benchmark("vanilla", () -> {
+                    new BenchmarkRunner.Benchmark("vanilla_alloc", () -> {
                         workload.fillVanilla();
                         return workload.output;
                     }),
-                    new BenchmarkRunner.Benchmark("batched", () -> {
-                        workload.batched.fillPrefilled(workload.output, workload.batchedInputs, workload.workspace);
+                    new BenchmarkRunner.Benchmark("batched_alloc", () -> {
+                        workload.fillBatched();
                         return workload.output;
                     }));
         }, LOGGER);
@@ -113,6 +113,9 @@ public final class BatchedSplineBenchmark {
             }
         }
 
+        private void fillBatched() {
+            batched.fillPrefilled(output, batchedInputs, workspace);
+        }
     }
 
     private static final class Coordinate implements ToFloatFunction<BatchInput>, Sampler {
