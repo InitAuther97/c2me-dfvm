@@ -45,18 +45,47 @@ public final class BatchedSplineBenchmark {
             workload.setup();
             LOGGER.info("Prefilled region: {}", workload.region);
             return List.of(
-                    new BenchmarkRunner.Benchmark("vanilla_alloc", () -> {
-                        workload.fillVanilla();
-                        return workload.output;
-                    }),
-                    new BenchmarkRunner.Benchmark("batched_alloc", () -> {
-                        workload.fillBatched();
-                        return workload.output;
-                    }));
+                    new BenchmarkRunner.Benchmark<>("vanilla_alloc", new SplineOperation(workload::fillVanilla, workload.output)),
+                    new BenchmarkRunner.Benchmark<>("batched_alloc", new SplineOperation(workload::fillBatched, workload.output)));
         }, LOGGER);
         LOGGER.info("{}: vanilla/batched time ratio {}", root,
                 results.getFirst().nanosPerOperation() / results.get(1).nanosPerOperation());
         return results;
+    }
+
+    private record SplineOperation(Runnable fill, SampleBuffer output) implements BenchmarkRunner.Operation<float[]> {
+        @Override
+        public void run() {
+            fill.run();
+        }
+
+        @Override
+        public float[] captureReference() {
+            run();
+            final float[] reference = new float[output.count()];
+            for (int i = 0; i < reference.length; i++) {
+                reference[i] = output.get(i);
+            }
+            return reference;
+        }
+
+        @Override
+        public void verify(float[] reference) {
+            if (output.count() != reference.length) {
+                throw new IllegalStateException("Expected " + reference.length + " samples, got " + output.count());
+            }
+            // The variants share the output buffer. Seed each position with a value that would fail verification.
+            for (int i = 0; i < reference.length; i++) {
+                output.set(i, Float.isNaN(reference[i]) ? 0.0F : Float.NaN);
+            }
+            run();
+            for (int i = 0; i < reference.length; i++) {
+                final float actual = output.get(i);
+                if (Float.floatToIntBits(actual) != Float.floatToIntBits(reference[i])) {
+                    throw new IllegalStateException("Sample " + i + ": expected " + reference[i] + ", got " + actual);
+                }
+            }
+        }
     }
 
     private static final class Workload {

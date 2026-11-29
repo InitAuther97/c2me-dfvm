@@ -23,21 +23,24 @@ import java.util.function.Supplier;
 public final class BenchmarkRunner {
 
     public static final String PROPERTY_PREFIX = "c2me.dfc.benchmark.";
-    @SuppressWarnings("unused") // Write-only volatile publication is intentional.
-    private static volatile Object blackhole;
 
     private static final AsyncProfiler PROFILER = AsyncProfiler.getInstance();
 
     private BenchmarkRunner() {
     }
 
-    /** Return the computed result; publishing it on every invocation keeps writes observable. */
-    @FunctionalInterface
-    public interface Operation {
-        Object run();
+    public interface Operation<R> {
+        /** Execute one timed invocation. */
+        void run();
+
+        /** Execute once and capture the result independently of any reusable output storage. */
+        R captureReference();
+
+        /** Execute once and throw IllegalStateException if the result differs from the reference. */
+        void verify(R reference);
     }
 
-    public record Benchmark(String name, Operation operation) {
+    public record Benchmark<R>(String name, Operation<R> operation) {
         public Benchmark {
             if (Objects.requireNonNull(name).isBlank()) throw new IllegalArgumentException("Empty benchmark name");
             Objects.requireNonNull(operation);
@@ -116,14 +119,14 @@ public final class BenchmarkRunner {
         }
     }
 
-    /** Setup runs once; each benchmark completes warmup and measurement before the next starts. */
-    public static List<Result> run(Config config, Supplier<List<Benchmark>> setup, Logger logger) {
+    /** Set up once, then warm up, verify, and measure each variant consecutively. */
+    public static <R> List<Result> run(Config config, Supplier<List<Benchmark<R>>> setup, Logger logger) {
         Objects.requireNonNull(config);
         Objects.requireNonNull(logger);
-        final List<Benchmark> benchmarks = List.copyOf(setup.get());
+        final List<Benchmark<R>> benchmarks = List.copyOf(setup.get());
         if (benchmarks.isEmpty()) throw new IllegalArgumentException("No benchmarks");
         final HashSet<String> names = new HashSet<>();
-        for (Benchmark benchmark : benchmarks) {
+        for (Benchmark<R> benchmark : benchmarks) {
             if (!names.add(benchmark.name)) throw new IllegalArgumentException("Duplicate benchmark: " + benchmark.name);
         }
         final Counters counters = new Counters();
@@ -139,14 +142,22 @@ public final class BenchmarkRunner {
                 config.measurementIterationTime.toMillis(), config.operationsPerBatch,
                 directory);
         logger.info("Requesting GC before warmup");
-        blackhole = null;
         System.gc(); // Release setup garbage before warmup; the JVM decides whether and when to collect.
         final List<Result> results = new ArrayList<>();
-        for (Benchmark benchmark : benchmarks) {
+        final Benchmark<R> reference = benchmarks.getFirst();
+        R expected = null;
+        for (Benchmark<R> benchmark : benchmarks) {
             final List<Iteration> measurements = new ArrayList<>(config.measurementIterations);
             for (int round = 0; round < config.warmupIterations; round++) {
                 runAndLogIteration("warmup", round, config.warmupIterations, benchmark,
                         config.warmupIterationTime, config.operationsPerBatch, counters, logger);
+            }
+            if (benchmarks.size() > 1) {
+                if (benchmark == reference) {
+                    expected = reference.operation.captureReference();
+                } else {
+                    verify(benchmark, reference.name, expected, logger);
+                }
             }
             try {
                 PROFILER.execute("start,event=alloc");
@@ -178,7 +189,17 @@ public final class BenchmarkRunner {
         return List.copyOf(results);
     }
 
-    private static Iteration runAndLogIteration(String phase, int round, int rounds, Benchmark benchmark,
+    private static <R> void verify(Benchmark<R> benchmark, String referenceName, R expected, Logger logger) {
+        try {
+            benchmark.operation.verify(expected);
+        } catch (IllegalStateException e) {
+            throw new IllegalStateException("Verification failed for " + benchmark.name
+                    + " against " + referenceName + ": " + e.getMessage(), e);
+        }
+        logger.info("Verified {} against {}", benchmark.name, referenceName);
+    }
+
+    private static Iteration runAndLogIteration(String phase, int round, int rounds, Benchmark<?> benchmark,
                                                 Duration iterationTime, int operationsPerBatch,
                                                 Counters counters, Logger logger) {
         final Iteration iteration = runIteration(benchmark.operation, iterationTime, operationsPerBatch, counters);
@@ -188,7 +209,7 @@ public final class BenchmarkRunner {
         return iteration;
     }
 
-    private static Iteration runIteration(Operation operation, Duration iterationTime, int operationsPerBatch, Counters counters) {
+    private static Iteration runIteration(Operation<?> operation, Duration iterationTime, int operationsPerBatch, Counters counters) {
         final long duration = iterationTime.toNanos();
         final long gcCountBefore = counters.gcCount();
         final long gcMillisBefore = counters.gcMillis();
@@ -199,7 +220,7 @@ public final class BenchmarkRunner {
         do {
             if (Thread.currentThread().isInterrupted()) throw new CancellationException("Benchmark interrupted");
             for (int i = 0; i < operationsPerBatch; i++) {
-                blackhole = operation.run();
+                operation.run();
             }
             operations += operationsPerBatch;
             elapsed = System.nanoTime() - start;
