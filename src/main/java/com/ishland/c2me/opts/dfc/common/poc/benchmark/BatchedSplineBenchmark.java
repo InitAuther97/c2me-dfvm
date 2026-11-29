@@ -1,10 +1,12 @@
 package com.ishland.c2me.opts.dfc.common.poc.benchmark;
 
 import com.ishland.c2me.opts.dfc.common.poc.BatchedSpline;
+import net.minecraft.server.world.ServerWorld;
 import net.minecraft.util.function.ToFloatFunction;
 import net.minecraft.util.math.Interval;
 import net.minecraft.util.math.Spline;
 import net.minecraft.util.math.noise.SamplingRegion;
+import net.minecraft.world.gen.densityfunction.DensityFunction;
 import net.minecraft.world.gen.sampler.SampleBuffer;
 import net.minecraft.world.gen.sampler.Sampler;
 import net.minecraft.world.gen.sampler.SamplingContext;
@@ -13,7 +15,7 @@ import org.apache.logging.log4j.Logger;
 
 import java.nio.file.Path;
 import java.util.ArrayList;
-import java.util.LinkedHashMap;
+import java.util.HashMap;
 import java.util.List;
 import java.util.Map;
 import java.util.SplittableRandom;
@@ -26,22 +28,20 @@ public final class BatchedSplineBenchmark {
     private BatchedSplineBenchmark() {
     }
 
-    /** Call from an initialized Minecraft environment, or enable the Fabric benchmark entry point. */
-    public static void main(String[] args) {
-        if (args.length != 0) throw new IllegalArgumentException("Configure the benchmark through c2me.dfc.benchmark.* system properties");
+    /** Run the configured fixtures using the loaded Overworld. */
+    public static void runConfigured(ServerWorld world) {
         final String prefix = BenchmarkRunner.PROPERTY_PREFIX;
         final BenchmarkRunner.Config config = BenchmarkRunner.Config.fromSystemProperties();
-        final long seed = Long.parseLong(System.getProperty(prefix + "seed", "42"));
-        final Path datapack = Path.of(System.getProperty(prefix + "datapack", "../Terralith_v2.6.5+26.3"));
+        final long originSeed = Long.parseLong(System.getProperty(prefix + "seed", "42"));
         final String[] roots = System.getProperty(prefix + "roots", "offset,factor,jaggedness").split(",", -1);
-        for (String root : roots) run(root.strip(), seed, datapack, config);
+        for (String root : roots) run(world, root.strip(), originSeed, config);
     }
 
-    public static List<BenchmarkRunner.Result> run(String root, long seed, Path datapack, BenchmarkRunner.Config config) {
-        LOGGER.info("Spline root={}, seed={}, datapack={}", root, seed, datapack.toAbsolutePath());
+    public static List<BenchmarkRunner.Result> run(ServerWorld world, String root, long originSeed, BenchmarkRunner.Config config) {
+        LOGGER.info("Spline root={}, world seed={}, origin seed={}", root, world.getSeed(), originSeed);
         Path dir = Path.of(".", "report", root);
         final List<BenchmarkRunner.Result> results = BenchmarkRunner.run(config.withDir(dir), () -> {
-            final Workload workload = new Workload(root, seed, datapack);
+            final Workload workload = new Workload(world, root, originSeed);
             workload.setup();
             LOGGER.info("Prefilled region: {}", workload.region);
             return List.of(
@@ -89,9 +89,9 @@ public final class BatchedSplineBenchmark {
     }
 
     private static final class Workload {
+        private final ServerWorld world;
         private final String root;
-        private final long seed;
-        private final Path datapack;
+        private final long originSeed;
         private SamplingRegion region;
         private SampleBuffer output;
         private ToFloatFunction<BatchInput> evaluator;
@@ -100,29 +100,23 @@ public final class BatchedSplineBenchmark {
         private float[][] batchedInputs;
         private final BatchInput input = new BatchInput();
 
-        private Workload(String root, long seed, Path datapack) {
+        private Workload(ServerWorld world, String root, long originSeed) {
+            this.world = world;
             this.root = root;
-            this.seed = seed;
-            this.datapack = datapack;
+            this.originSeed = originSeed;
         }
 
         private void setup() {
-            final SplittableRandom random = new SplittableRandom(seed);
+            final SplittableRandom random = new SplittableRandom(originSeed);
             final int originX = random.nextInt(-7_499_996, 7_499_997) * 4;
             final int originZ = random.nextInt(-7_499_996, 7_499_997) * 4;
             region = new SamplingRegion(5, 49, 5, originX, -64, originZ, 4, 8, 4);
             output = SampleBuffer.withCount(region.getVolume());
-            final Map<String, Coordinate> byName = new LinkedHashMap<>();
-            final java.util.function.Function<String, Coordinate> coordinateFactory = name ->
-                    byName.computeIfAbsent(name, key -> new Coordinate(key, region));
-            final Spline<Coordinate> spline = TerralithSplineFixtures.load(datapack, root, coordinateFactory);
-            // Publish the actual DF bounds before either evaluator compiles its coordinate ranges.
-            // Fill once; every warmup and measurement reuses these arrays.
-            final TerralithDensityInputs densityInputs = new TerralithDensityInputs(datapack, byName.keySet(), seed);
-            for (Coordinate coordinate : byName.values()) {
-                coordinate.range = densityInputs.getRange(coordinate.name);
-                densityInputs.fill(coordinate.name, region, coordinate.values);
-            }
+            final TerralithDensityInputs densityInputs = new TerralithDensityInputs(world.getChunkManager().getNoiseConfig());
+            final Map<DensityFunction, Coordinate> coordinates = new HashMap<>();
+            final Spline<Coordinate> spline = TerralithSplineFixtures.load(world.getRegistryManager(), root)
+                    .mapLocation(wrapper -> coordinates.computeIfAbsent(wrapper.function(), function ->
+                            new Coordinate(region, function.getRange(), densityInputs.sample(function, region))));
             evaluator = Spline.toFunction(spline);
             final ArrayList<float[]> compiledInputs = new ArrayList<>();
             batched = new BatchedSpline(spline, coordinate -> {
@@ -148,15 +142,14 @@ public final class BatchedSplineBenchmark {
     }
 
     private static final class Coordinate implements ToFloatFunction<BatchInput>, Sampler {
-        private final String name;
         private final SamplingRegion region;
         private final float[] values;
-        private Interval range = Interval.UNBOUNDED;
+        private final Interval range;
 
-        private Coordinate(String name, SamplingRegion region) {
-            this.name = name;
+        private Coordinate(SamplingRegion region, Interval range, float[] values) {
             this.region = region;
-            values = new float[region.getVolume()];
+            this.range = range;
+            this.values = values;
         }
 
         @Override

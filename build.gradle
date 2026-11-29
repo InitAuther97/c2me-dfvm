@@ -43,7 +43,7 @@ loom {
 			vmArg '-XX:+LogCompilation'
 			vmArg '-XX:+PrintAssembly'
 			vmArg '-XX:-DisplayVMOutput'
-			vmArg '-XX:CompileCommand=dontinline,com.ishland.c2me.opts.dfc.common.poc.benchmark.BatchedSplineBenchmark::main'
+			vmArg '-XX:CompileCommand=dontinline,com.ishland.c2me.opts.dfc.common.poc.benchmark.BatchedSplineBenchmark::runConfigured'
 			vmArg '-XX:CompileCommand=dontinline,com.ishland.c2me.opts.dfc.common.poc.benchmark.BatchedSplineBenchmark$Workload::fillVanilla'
 			vmArg '-XX:CompileCommand=dontinline,com.ishland.c2me.opts.dfc.common.poc.benchmark.BatchedSplineBenchmark$Workload::fillBatched'
         }

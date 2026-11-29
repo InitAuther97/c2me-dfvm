@@ -1,43 +1,50 @@
 package com.ishland.c2me.opts.dfc.common.poc.benchmark;
 
-import com.google.gson.JsonElement;
-import com.google.gson.JsonObject;
-import com.mojang.serialization.Codec;
-import com.mojang.serialization.JsonOps;
+import net.minecraft.registry.DynamicRegistryManager;
+import net.minecraft.registry.RegistryKeys;
 import net.minecraft.util.Identifier;
-import net.minecraft.util.function.ToFloatFunction;
 import net.minecraft.util.math.Spline;
+import net.minecraft.world.gen.densityfunction.BinaryOperationDensityFunction;
+import net.minecraft.world.gen.densityfunction.CacheDensityFunction;
+import net.minecraft.world.gen.densityfunction.ConstantDensityFunction;
+import net.minecraft.world.gen.densityfunction.DensityFunction;
+import net.minecraft.world.gen.densityfunction.LerpDensityFunction;
+import net.minecraft.world.gen.densityfunction.SplineDensityFunction;
 
-import java.nio.file.Files;
-import java.nio.file.Path;
-import java.util.function.Function;
-
-/** Native 26.3 spline tables read from Terralith 2.6.5, preserving every inline endpoint. */
+/** Selects the inner spline of an Overworld density function loaded by the server. */
 public final class TerralithSplineFixtures {
 
     private TerralithSplineFixtures() {
     }
 
-    public static <I extends ToFloatFunction<?>> Spline<I> load(Path datapack, String root, Function<String, I> coordinates) {
+    public static Spline<SplineDensityFunction.DensityFunctionWrapper> load(DynamicRegistryManager registries, String root) {
         final boolean offset = switch (root) {
             case "offset" -> true;
             case "factor", "jaggedness" -> false;
             default -> throw new IllegalArgumentException("Unknown Terralith spline root: " + root);
         };
         final Identifier source = Identifier.of("minecraft:overworld/" + root);
-        final Path path = datapack.resolve("data/minecraft/worldgen/density_function/overworld/" + root + ".json");
-        if (!Files.isRegularFile(path)) throw new IllegalArgumentException("Missing Terralith spline fixture: " + path.toAbsolutePath());
-        final JsonElement resource = TerralithDensityInputs.readResource(datapack, "density_function", source);
-        // Exclude the outer cache/blending wrappers and offset bias from the timed spline.
-        JsonObject body = resource.getAsJsonObject().getAsJsonObject("input").getAsJsonObject("second");
-        if (offset) body = body.getAsJsonObject("right");
-        if (!body.get("type").getAsString().equals("minecraft:spline")) {
-            throw new IllegalArgumentException("Expected a spline in Terralith density function " + source);
+        final DensityFunction function = registries.getOrThrow(RegistryKeys.DENSITY_FUNCTION).get(source);
+        if (function == null) {
+            throw new IllegalArgumentException("Missing loaded density function " + source);
         }
-        final Codec<I> coordinateCodec = Codec.STRING.xmap(name -> coordinates.apply(Identifier.of(name).toString()), _ -> {
-            throw new UnsupportedOperationException("Benchmark fixtures are decode-only");
-        });
-        return Spline.createCodec(coordinateCodec).parse(JsonOps.INSTANCE, body.get("spline"))
-                .getOrThrow(error -> new IllegalArgumentException("Cannot decode Terralith spline " + source + ": " + error));
+        if (!(function instanceof CacheDensityFunction(LerpDensityFunction(_, _, var inner)))) {
+            throw new IllegalArgumentException("Expected a cached blend in loaded density function " + source);
+        }
+
+        // The benchmark times the inner spline without its blend or the offset bias.
+        DensityFunction body = inner;
+        if (offset && body instanceof BinaryOperationDensityFunction(var type, var left, var right)
+                && type == BinaryOperationDensityFunction.Type.ADD) {
+            if (left instanceof ConstantDensityFunction) {
+                body = right;
+            } else if (right instanceof ConstantDensityFunction) {
+                body = left;
+            }
+        }
+        if (body instanceof SplineDensityFunction(var spline)) {
+            return spline;
+        }
+        throw new IllegalArgumentException("Expected a spline in loaded density function " + source);
     }
 }

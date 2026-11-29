@@ -6,13 +6,13 @@ import net.fabricmc.fabric.api.event.lifecycle.v1.ServerLifecycleEvents;
 import java.util.concurrent.CompletableFuture;
 import java.util.concurrent.TimeUnit;
 
-/** Run explicitly during Fabric initialization, before normal gameplay starts. */
+/** Run on the server thread after the Overworld and its datapacks are loaded. */
 public final class SplineBenchmarkEntrypoint implements ModInitializer {
 
     @Override
     public void onInitialize() {
-        ServerLifecycleEvents.SERVER_STARTED.register(executor -> CompletableFuture
-                .delayedExecutor(1000, TimeUnit.MILLISECONDS, executor)
-                .execute(() -> BatchedSplineBenchmark.main(new String[0])));
+        ServerLifecycleEvents.SERVER_STARTED.register(server -> CompletableFuture
+                .delayedExecutor(1000, TimeUnit.MILLISECONDS, server)
+                .execute(() -> BatchedSplineBenchmark.runConfigured(server.getOverworld())));
     }
 }
