@@ -7,11 +7,11 @@ import net.minecraft.world.gen.sampler.SampleBuffer;
 import net.minecraft.world.gen.sampler.SamplingContext;
 
 /** Prefills coordinate samples using the Overworld's noise configuration. */
-final class TerralithDensityInputs {
+final class SplineDensityInputs {
 
     private final NoiseConfig noiseConfig;
 
-    TerralithDensityInputs(NoiseConfig noiseConfig) {
+    SplineDensityInputs(NoiseConfig noiseConfig) {
         this.noiseConfig = noiseConfig;
     }
 
