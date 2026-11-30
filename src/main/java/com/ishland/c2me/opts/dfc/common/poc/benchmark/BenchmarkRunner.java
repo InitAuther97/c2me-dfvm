@@ -160,7 +160,7 @@ public final class BenchmarkRunner {
                 }
             }
             try {
-                PROFILER.execute("start,event=alloc");
+                PROFILER.execute("start,event=cpu");
             } catch (IOException e) {
                 throw new UncheckedIOException(e);
             }
@@ -169,7 +169,7 @@ public final class BenchmarkRunner {
                         config.measurementIterationTime, config.operationsPerBatch, counters, logger));
             }
             try {
-                String result = PROFILER.execute("dump,traces=25");
+                String result = PROFILER.execute("dump,flat=25");
                 Files.writeString(config.reportDir.resolve(benchmark.name), result);
                 PROFILER.stop();
             } catch (IOException e) {

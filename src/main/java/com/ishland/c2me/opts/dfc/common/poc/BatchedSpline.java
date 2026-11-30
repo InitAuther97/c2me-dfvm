@@ -13,6 +13,8 @@ import net.minecraft.world.gen.sampler.SampleBuffer;
 import net.minecraft.world.gen.sampler.Sampler;
 import net.minecraft.world.gen.sampler.SamplingContext;
 
+import java.lang.foreign.Arena;
+import java.lang.foreign.MemorySegment;
 import java.lang.invoke.MethodHandles;
 import java.lang.invoke.VarHandle;
 import java.math.BigInteger;
@@ -63,6 +65,10 @@ public final class BatchedSpline implements Sampler {
 
     private static final VectorSpecies<Float> PREPARE_SPECIES = FloatVector.SPECIES_256;
     private static final VectorSpecies<Integer> PREPARE_INT_SPECIES = IntVector.SPECIES_256;
+    private static final MemorySegment INDICES_ALIGNED = Arena.ofAuto().allocate(
+            (long) Integer.BYTES * PREPARE_INT_SPECIES.length(),
+            (long) Integer.BYTES * PREPARE_SPECIES.length()
+    );
     private static final IntVector PREPARE_LANE_BITS = IntVector.broadcast(PREPARE_INT_SPECIES, 1)
             .lanewise(VectorOperators.LSHL, IntVector.zero(PREPARE_INT_SPECIES).addIndex(1));
 
@@ -182,7 +188,15 @@ public final class BatchedSpline implements Sampler {
 
     /** Creates caller-owned scratch for this sampler. Do not share a workspace between concurrent calls. */
     public Workspace createWorkspace() {
-        return new Workspace(this);
+        return new Workspace(this, new int[PREPARE_INT_SPECIES.length()]);
+    }
+
+    /** Creates a workspace borrowing an index map that the caller keeps exclusive during evaluation. */
+    public Workspace createWorkspace(int[] gatherIndices) {
+        if (gatherIndices.length < PREPARE_INT_SPECIES.length()) {
+            throw new IllegalArgumentException("Gather index map must fit " + PREPARE_INT_SPECIES.length() + " lanes");
+        }
+        return new Workspace(this, gatherIndices);
     }
 
     /** Reuses caller-owned scratch with classification and result storage preallocated. */
@@ -285,6 +299,7 @@ public final class BatchedSpline implements Sampler {
 
     private void prepare(Node node, Evaluation evaluation, long requested) {
         final float[] coordinateElements = evaluation.coordinates.array(node.coordinate);
+        final int[] gatherIndices = evaluation.gatherIndices;
         final int endpointOffset = node.id * Long.SIZE;
         final int laneCount = PREPARE_INT_SPECIES.length();
         final long groupMask = (1L << laneCount) - 1L;
@@ -307,8 +322,10 @@ public final class BatchedSpline implements Sampler {
             IntVector right = lastKnot;
             for (int i = 0; i < loopTrip; i++) {
                 final IntVector middle = left.add(right).add(1).lanewise(VectorOperators.LSHR, 1);
+                middle.intoArray(gatherIndices, 0);
+                // Every midpoint is a valid knot index, including in inactive lanes.
                 final FloatVector locations = FloatVector.fromArray(PREPARE_SPECIES, node.locations,
-                        0, middle.toArray(), 0, active);
+                        0, gatherIndices, 0);
                 final VectorMask<Integer> goLeft = inputs.compare(VectorOperators.LT, locations).cast(PREPARE_INT_SPECIES);
                 right = right.blend(middle.sub(1), goLeft);
                 left = middle.blend(left, goLeft);
@@ -577,9 +594,9 @@ public final class BatchedSpline implements Sampler {
         private final PrefilledCoordinates prefilledCoordinates = new PrefilledCoordinates();
         private final Evaluation evaluation;
 
-        private Workspace(BatchedSpline owner) {
+        private Workspace(BatchedSpline owner, int[] gatherIndices) {
             this.owner = owner;
-            evaluation = new Evaluation(owner, owner.batchSize);
+            evaluation = new Evaluation(owner, owner.batchSize, gatherIndices);
         }
     }
 
@@ -593,13 +610,19 @@ public final class BatchedSpline implements Sampler {
         private final int capacity;
         private final long[] requested;
         private final byte[] endpointIndices;
+        private final int[] gatherIndices;
         private final float[] values;
         private int base;
 
         private Evaluation(BatchedSpline owner, int capacity) {
+            this(owner, capacity, new int[PREPARE_INT_SPECIES.length()]);
+        }
+
+        private Evaluation(BatchedSpline owner, int capacity, int[] gatherIndices) {
             this.capacity = capacity;
             this.requested = new long[owner.executionOrder.length];
             this.endpointIndices = new byte[Math.multiplyExact(requested.length, Long.SIZE)];
+            this.gatherIndices = gatherIndices;
             this.values = new float[owner.resultStorageLength];
         }
 

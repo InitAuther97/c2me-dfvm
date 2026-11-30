@@ -1,6 +1,7 @@
 package com.ishland.c2me.opts.dfc.common.poc.benchmark;
 
 import com.ishland.c2me.opts.dfc.common.poc.BatchedSpline;
+import jdk.incubator.vector.IntVector;
 import net.minecraft.registry.Registry;
 import net.minecraft.registry.RegistryKeys;
 import net.minecraft.server.world.ServerWorld;
@@ -26,6 +27,7 @@ import java.util.SplittableRandom;
 public final class BatchedSplineBenchmark {
 
     private static final Logger LOGGER = LogManager.getLogger(BatchedSplineBenchmark.class);
+    private static final int[] GATHER_INDICES = new int[IntVector.SPECIES_256.length()];
 
     private BatchedSplineBenchmark() {
     }
@@ -65,8 +67,8 @@ public final class BatchedSplineBenchmark {
         return null;
     }
 
-    private static List<BenchmarkRunner.Result> run(ServerWorld world, Suite suite, String root, long originSeed,
-                                                     BenchmarkRunner.Config config) {
+    private static synchronized List<BenchmarkRunner.Result> run(ServerWorld world, Suite suite, String root, long originSeed,
+                                                                 BenchmarkRunner.Config config) {
         LOGGER.info("Spline root={}, world seed={}, origin seed={}", root, world.getSeed(), originSeed);
         Path dir = Path.of(".", "report", root);
         final List<BenchmarkRunner.Result> results = BenchmarkRunner.run(config.withDir(dir), () -> {
@@ -74,8 +76,8 @@ public final class BatchedSplineBenchmark {
             workload.setup();
             LOGGER.info("Prefilled region: {}", workload.region);
             return List.of(
-                    new BenchmarkRunner.Benchmark<>("vanilla_alloc", new SplineOperation(workload::fillVanilla, workload.output)),
-                    new BenchmarkRunner.Benchmark<>("batched_alloc", new SplineOperation(workload::fillBatched, workload.output)));
+                    new BenchmarkRunner.Benchmark<>("vanilla", new SplineOperation(workload::fillVanilla, workload.output)),
+                    new BenchmarkRunner.Benchmark<>("batched", new SplineOperation(workload::fillBatched, workload.output)));
         }, LOGGER);
         LOGGER.info("{}: vanilla/batched time ratio {}", root,
                 results.getFirst().nanosPerOperation() / results.get(1).nanosPerOperation());
@@ -175,7 +177,7 @@ public final class BatchedSplineBenchmark {
                 compiledInputs.add(coordinate.values);
                 return coordinate;
             }); // 64 per batch
-            workspace = batched.createWorkspace();
+            workspace = batched.createWorkspace(GATHER_INDICES);
             batchedInputs = compiledInputs.toArray(float[][]::new);
 
         }
