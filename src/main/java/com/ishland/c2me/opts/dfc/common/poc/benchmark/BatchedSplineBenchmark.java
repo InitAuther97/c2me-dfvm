@@ -11,8 +11,6 @@ import net.minecraft.util.math.Spline;
 import net.minecraft.util.math.noise.SamplingRegion;
 import net.minecraft.world.gen.densityfunction.DensityFunction;
 import net.minecraft.world.gen.sampler.SampleBuffer;
-import net.minecraft.world.gen.sampler.Sampler;
-import net.minecraft.world.gen.sampler.SamplingContext;
 import org.apache.logging.log4j.LogManager;
 import org.apache.logging.log4j.Logger;
 
@@ -170,13 +168,10 @@ public final class BatchedSplineBenchmark {
             final Map<DensityFunction, Coordinate> coordinates = new HashMap<>();
             final Spline<Coordinate> spline = source
                     .mapLocation(wrapper -> coordinates.computeIfAbsent(wrapper.function(), function ->
-                            new Coordinate(region, function.getRange(), densityInputs.sample(function, region))));
+                            new Coordinate(function.getRange(), densityInputs.sample(function, region))));
             evaluator = Spline.toFunction(spline);
             final ArrayList<float[]> compiledInputs = new ArrayList<>();
-            batched = new BatchedSpline(spline, coordinate -> {
-                compiledInputs.add(coordinate.values);
-                return coordinate;
-            }); // 64 per batch
+            batched = new BatchedSpline(spline, coordinate -> compiledInputs.add(coordinate.values));
             workspace = batched.createWorkspace(GATHER_INDICES);
             batchedInputs = compiledInputs.toArray(float[][]::new);
 
@@ -195,13 +190,11 @@ public final class BatchedSplineBenchmark {
         }
     }
 
-    private static final class Coordinate implements ToFloatFunction<BatchInput>, Sampler {
-        private final SamplingRegion region;
+    private static final class Coordinate implements ToFloatFunction<BatchInput> {
         private final float[] values;
         private final Interval range;
 
-        private Coordinate(SamplingRegion region, Interval range, float[] values) {
-            this.region = region;
+        private Coordinate(Interval range, float[] values) {
             this.range = range;
             this.values = values;
         }
@@ -216,15 +209,6 @@ public final class BatchedSplineBenchmark {
             return range;
         }
 
-        @Override
-        public void fill(SamplingContext context, SampleBuffer output, SamplingRegion region) {
-            throw new UnsupportedOperationException("Benchmark coordinate arrays must be prefilled before evaluation");
-        }
-
-        @Override
-        public float sample(SamplingContext context, int x, int y, int z) {
-            return values[region.getIndexFromBlockCoords(x, y, z)];
-        }
     }
 
     private static final class BatchInput {

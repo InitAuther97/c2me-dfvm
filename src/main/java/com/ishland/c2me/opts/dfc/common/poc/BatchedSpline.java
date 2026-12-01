@@ -5,29 +5,23 @@ import jdk.incubator.vector.*;
 import net.minecraft.util.function.ToFloatFunction;
 import net.minecraft.util.math.Interval;
 import net.minecraft.util.math.Spline;
-import net.minecraft.util.math.noise.SamplingRegion;
-import net.minecraft.world.gen.densityfunction.DensityFunction;
-import net.minecraft.world.gen.densityfunction.SplineDensityFunction;
-import net.minecraft.world.gen.sampler.PooledSampleBuffer;
 import net.minecraft.world.gen.sampler.SampleBuffer;
-import net.minecraft.world.gen.sampler.Sampler;
-import net.minecraft.world.gen.sampler.SamplingContext;
 
 import java.lang.foreign.Arena;
 import java.lang.foreign.MemorySegment;
 import java.math.BigInteger;
 import java.util.*;
-import java.util.function.Function;
+import java.util.function.Consumer;
 
 /**
- * Prototype spline sampler with a fixed execution order and shared result storage.
- * Construct with {@code new BatchedSpline(compileContext, densityFunction.spline())}.
+ * Prototype spline evaluator for prefilled coordinates with a fixed execution order and shared
+ * result storage.
  * The root must be a {@link Spline.Implementation}; fixed endpoint values are inlined into
  * their parent's tables, and a {@link Spline.FixedFloatFunction} root is rejected.
  *
- * <p>Coordinates are filled lazily for the entire region, as in Minecraft's batch strategy.
- * Spline evaluation uses chunks of at most 64 positions. Construction schedules children before
- * parents to minimize peak live spline results. Preparation marks a child for the whole batch as
+ * <p>Execution takes whole vector groups in batches of at most 64 positions.
+ * Construction schedules children before parents to minimize peak live spline results.
+ * Preparation marks a child for the whole batch as
  * soon as any position selects it. Each marked spline records an 8-bit bucket for every valid
  * position. The last knot's index selects right extrapolation. A spline reserves bucket 255 for
  * left extrapolation when its coordinate's range can fall below the first knot. Evaluation runs
@@ -42,10 +36,9 @@ import java.util.function.Function;
  * prefilled evaluations. Otherwise, evaluation scratch is local to each call. Scratch is bounded
  * by the chunk size and compiled spline graph rather than the whole region. Batch request flags
  * reset before each batch.
- * Coordinate buffers remain live until {@link #fill} finishes. This class is standalone and
- * does not replace Minecraft's spline sampler or participate in IR lowering.
+ * Prefilled coordinate arrays remain live for the duration of each call.
  */
-public final class BatchedSpline implements Sampler {
+public final class BatchedSpline {
 
     private static final int MAX_LOCATIONS = 1 << Byte.SIZE;
     private static final int LEFT_EXTRAPOLATION = MAX_LOCATIONS - 1;
@@ -66,34 +59,29 @@ public final class BatchedSpline implements Sampler {
             (long) Integer.BYTES * PREPARE_SPECIES.length()
     );
     private final Node root;
-    private final Sampler[] coordinates;
+    private final int coordinateCount;
     private final Node[] executionOrder;
     private final int resultStorageLength;
     private final int batchCapacity;
 
-    public BatchedSpline(DensityFunction.CompileContext context,
-                         Spline<SplineDensityFunction.DensityFunctionWrapper> spline) {
-        this(spline, wrapper -> wrapper.function().compile(context));
-    }
-
-    /** Allows using already compiled coordinate samplers or other spline coordinate types. */
+    /** Reports each coordinate in the order used by the prefilled input arrays. */
     public <I extends ToFloatFunction<?>> BatchedSpline(
-            Spline<I> spline, Function<? super I, ? extends Sampler> coordinateCompiler) {
-        this(spline, coordinateCompiler, DEFAULT_BATCH_SIZE);
+            Spline<I> spline, Consumer<? super I> coordinateConsumer) {
+        this(spline, coordinateConsumer, DEFAULT_BATCH_SIZE);
     }
 
     /**
      * @param batchCount number of eight-lane vector groups per batch, from 1 to 8
      */
     public <I extends ToFloatFunction<?>> BatchedSpline(
-            Spline<I> spline, Function<? super I, ? extends Sampler> coordinateCompiler,
+            Spline<I> spline, Consumer<? super I> coordinateConsumer,
             int batchCount) {
         if (batchCount <= 0 || batchCount > DEFAULT_BATCH_SIZE) {
             throw new IllegalArgumentException("Vector group count must be between 1 and " + DEFAULT_BATCH_SIZE);
         }
-        final Builder<I> builder = new Builder<>(Objects.requireNonNull(coordinateCompiler));
+        final Builder<I> builder = new Builder<>(Objects.requireNonNull(coordinateConsumer));
         this.root = builder.compile(Objects.requireNonNull(spline));
-        this.coordinates = builder.coordinates.toArray(Sampler[]::new);
+        this.coordinateCount = builder.coordinateIndices.size();
         this.executionOrder = new Node[builder.compiledNodes.size()];
         this.resultStorageLength = schedule(builder.compiledNodes, root, executionOrder);
         this.batchCapacity = batchCount * PREPARE_SPECIES.length();
@@ -156,30 +144,20 @@ public final class BatchedSpline implements Sampler {
         return slotCount * Long.SIZE;
     }
 
-    @Override
-    public void fill(SamplingContext context, SampleBuffer output, SamplingRegion region) {
-        if (output.count() != region.getVolume()) {
-            throw new IllegalArgumentException("Output size must match the sampling region");
-        }
-        final int paddedLength = paddedCoordinateLength(output.count());
-        try (BatchCoordinates input = new BatchCoordinates(context, region, coordinates, paddedLength)) {
-            fillBatch(input, output, new Evaluation(this, Math.min(batchCapacity, output.count())));
-        }
-    }
-
     /**
      * Evaluates already sampled coordinates. Use
      * {@link #paddedCoordinateLength(int)} and fill the extra elements with NaN to avoid input copies.
-     * Arrays follow the order in which {@code coordinateCompiler} was called at construction,
+     * Arrays follow the order in which {@code coordinateConsumer} was called at construction,
      * contain at least {@code output.count()} positions, and must remain unchanged during this call.
+     * Sample coordinates must be non-NaN.
      * The declared coordinate range must cover any input below the first knot.
      * Use the workspace overload to reuse evaluation scratch between calls.
      */
     public void fillPrefilled(SampleBuffer output, float[][] coordinateInputs) {
-        fillPrefilledUnchecked(output, preparePrefilledInputs(output.count(), coordinateInputs), createWorkspace());
+        fillPrefilled(output, coordinateInputs, createWorkspace());
     }
 
-    /** Creates caller-owned scratch for this sampler. Do not share a workspace between concurrent calls. */
+    /** Creates caller-owned scratch for this spline. Do not share a workspace between concurrent calls. */
     public Workspace createWorkspace() {
         return new Workspace(this, new int[PREPARE_INT_SPECIES.length()]);
     }
@@ -195,7 +173,7 @@ public final class BatchedSpline implements Sampler {
     /** Reuses caller-owned scratch with classification and result storage preallocated. */
     public void fillPrefilled(SampleBuffer output, float[][] coordinateInputs, Workspace workspace) {
         if (workspace.owner != this) throw new IllegalArgumentException("Workspace belongs to another spline");
-        fillPrefilledUnchecked(output, preparePrefilledInputs(output.count(), coordinateInputs), workspace);
+        fillBatch(preparePrefilledInputs(output.count(), coordinateInputs), output, workspace.evaluation);
     }
 
     /** Returns the array length for a coordinate input padded to a whole vector group. */
@@ -211,8 +189,8 @@ public final class BatchedSpline implements Sampler {
     }
 
     private float[][] preparePrefilledInputs(int count, float[][] coordinateInputs) {
-        if (coordinateInputs.length != coordinates.length) {
-            throw new IllegalArgumentException("Expected " + coordinates.length + " coordinate arrays");
+        if (coordinateInputs.length != coordinateCount) {
+            throw new IllegalArgumentException("Expected " + coordinateCount + " coordinate arrays");
         }
         final int paddedLength = paddedCoordinateLength(count);
         float[][] prepared = coordinateInputs;
@@ -229,26 +207,17 @@ public final class BatchedSpline implements Sampler {
         return prepared;
     }
 
-    private void fillPrefilledUnchecked(SampleBuffer output, float[][] coordinateInputs, Workspace workspace) {
-        workspace.prefilledCoordinates.elements = coordinateInputs;
-        try {
-            fillBatch(workspace.prefilledCoordinates, output, workspace.evaluation);
-        } finally {
-            workspace.prefilledCoordinates.elements = null;
-        }
-    }
-
-    private void fillBatch(Coordinates input, SampleBuffer output, Evaluation evaluation) {
-        final int capacity = Math.min(evaluation.capacity, output.count());
+    private void fillBatch(float[][] input, SampleBuffer output, Evaluation evaluation) {
+        final int outputCount = output.count();
         final float[] outputElements = ((SampleBufferAccessor) output).c2me$dfc$getElements();
         final int resultOffset = slotOffset(root.resultSlot);
         evaluation.coordinates = input;
         try {
             int base = 0;
-            while (base < output.count()) {
-                final int sampleCount = Math.min(capacity, output.count() - base);
-                evaluation.begin(base);
-                execute(evaluation, sampleCount);
+            while (base < outputCount) {
+                final int sampleCount = Math.min(batchCapacity, outputCount - base);
+                evaluation.begin(base, sampleCount);
+                execute(evaluation, Math.ceilDiv(sampleCount, PREPARE_SPECIES.length()));
                 final float[] values = evaluation.values;
                 System.arraycopy(values, resultOffset, outputElements, base, sampleCount);
                 base += sampleCount;
@@ -258,18 +227,13 @@ public final class BatchedSpline implements Sampler {
         }
     }
 
-    @Override
-    public float sample(SamplingContext context, int x, int y, int z) {
-        final SingleCoordinates input = new SingleCoordinates(context, coordinates, x, y, z);
-        final Evaluation evaluation = new Evaluation(this, 1);
-        evaluation.coordinates = input;
-        evaluation.begin(0);
-        execute(evaluation, 1);
-        return evaluation.values[slotOffset(root.resultSlot)];
-    }
-
-    private void execute(Evaluation evaluation, int sampleCount) {
-        final int batchCount = Math.ceilDiv(sampleCount, PREPARE_SPECIES.length());
+    private void execute(Evaluation evaluation, int batchCount) {
+        final int lanes = PREPARE_SPECIES.length();
+        final int sampleCount = evaluation.sampleCount;
+        if (sampleCount <= 0 || sampleCount > batchCapacity || evaluation.base % lanes != 0
+                || batchCount != Math.ceilDiv(sampleCount, lanes)) {
+            throw new IllegalArgumentException("Execution requires aligned vector groups within the configured batch capacity");
+        }
         evaluation.markRequested(root.id);
         // Reverse topological order collects every parent's requests before visiting a child.
         for (int i = executionOrder.length - 1; i >= 0; i--) {
@@ -284,7 +248,7 @@ public final class BatchedSpline implements Sampler {
 
     private static void prepare(Node node, Evaluation evaluation, int batchCount) {
         final float[] locationArr = node.locations;
-        final float[] coordinateElements = evaluation.coordinates.array(node.coordinate);
+        final float[] coordinateElements = evaluation.coordinates[node.coordinate];
         final int[] gatherIndices = evaluation.gatherIndices;
         final byte[] bucketIds = evaluation.bucketIds;
         final int bucketOffset = node.id * Long.SIZE;
@@ -389,7 +353,7 @@ public final class BatchedSpline implements Sampler {
     }
 
     private void evaluate(Node node, Evaluation evaluation, int count) {
-        final float[] coordinateElements = evaluation.coordinates.array(node.coordinate);
+        final float[] coordinateElements = evaluation.coordinates[node.coordinate];
         final float[] values = evaluation.values;
         final int bucketOffset = node.id * Long.SIZE;
         final int resultOffset = slotOffset(node.resultSlot);
@@ -509,14 +473,13 @@ public final class BatchedSpline implements Sampler {
      * tables, and numbers each node after its children.
      */
     private static final class Builder<I extends ToFloatFunction<?>> {
-        private final Function<? super I, ? extends Sampler> compiler;
+        private final Consumer<? super I> coordinateConsumer;
         private final Map<I, Integer> coordinateIndices = new HashMap<>();
-        private final ArrayList<Sampler> coordinates = new ArrayList<>();
         private final Map<Spline<I>, Node> nodes = new HashMap<>();
         private final ArrayList<Node> compiledNodes = new ArrayList<>();
 
-        private Builder(Function<? super I, ? extends Sampler> compiler) {
-            this.compiler = compiler;
+        private Builder(Consumer<? super I> coordinateConsumer) {
+            this.coordinateConsumer = coordinateConsumer;
         }
 
         private Node compile(Spline<I> spline) {
@@ -529,8 +492,8 @@ public final class BatchedSpline implements Sampler {
                 case Spline.Implementation<I>(I coordinate, float[] locations, List<Spline<I>> values, float[] derivatives) -> {
                     Integer coordinateIndex = coordinateIndices.get(coordinate);
                     if (coordinateIndex == null) {
-                        coordinateIndex = coordinates.size();
-                        coordinates.add(Objects.requireNonNull(compiler.apply(coordinate), "Compiled coordinate sampler"));
+                        coordinateIndex = coordinateIndices.size();
+                        coordinateConsumer.accept(coordinate);
                         coordinateIndices.put(coordinate, coordinateIndex);
                     }
                     final int count = values.size();
@@ -566,113 +529,17 @@ public final class BatchedSpline implements Sampler {
     }
 
     /**
-     * Supplies padded coordinate-function arrays by coordinate ID. Elements are addressed by
-     * full-region point index (base + n).
-     */
-    @FunctionalInterface
-    private interface Coordinates {
-        float[] array(int coordinate);
-    }
-
-    /** Holds the prepared coordinate arrays for one fillPrefilled call. */
-    private static final class PrefilledCoordinates implements Coordinates {
-        private float[][] elements;
-
-        @Override
-        public float[] array(int coordinate) {
-            return elements[coordinate];
-        }
-    }
-
-    /**
-     * Lazily samples each requested coordinate function over the whole region, retaining its pooled
-     * buffer across chunks and both execution passes. Buffers must expose backing arrays; closing
-     * releases all buffers it allocated, including when setup or sampling fails.
-     */
-    private static final class BatchCoordinates implements Coordinates, AutoCloseable {
-        private final SamplingContext context;
-        private final SamplingRegion region;
-        private final int paddedLength;
-        private final Sampler[] samplers;
-        private final PooledSampleBuffer[] buffers;
-        private final float[][] elements;
-
-        private BatchCoordinates(SamplingContext context, SamplingRegion region, Sampler[] samplers, int paddedLength) {
-            this.context = context;
-            this.region = region;
-            this.paddedLength = paddedLength;
-            this.samplers = samplers;
-            this.buffers = new PooledSampleBuffer[samplers.length];
-            this.elements = new float[samplers.length][];
-        }
-
-        @Override
-        public float[] array(int coordinate) {
-            float[] values = elements[coordinate];
-            if (values == null) {
-                final PooledSampleBuffer buffer = context.allocateBufferFor(region);
-                // Register before fill so exceptional exits also release the allocation.
-                buffers[coordinate] = buffer;
-                values = ((SampleBufferAccessor) buffer).c2me$dfc$getElements();;
-                samplers[coordinate].fill(context, buffer, region);
-                values = padCoordinateTail(values, region.getVolume(), paddedLength);
-                elements[coordinate] = values;
-            }
-            return values;
-        }
-
-        @Override
-        public void close() {
-            for (PooledSampleBuffer buffer : buffers) if (buffer != null) buffer.close();
-        }
-    }
-
-    /**
-     * Adapts one spatial point to the coordinate interface. Caches each coordinate-function sample
-     * in a padded vector-width array for reuse by preparation, evaluation, and different spline nodes.
-     */
-    private static final class SingleCoordinates implements Coordinates {
-        private final SamplingContext context;
-        private final Sampler[] samplers;
-        private final float[][] elements;
-        private final int x, y, z;
-
-        private SingleCoordinates(SamplingContext context, Sampler[] samplers, int x, int y, int z) {
-            this.context = context;
-            this.samplers = samplers;
-            this.elements = new float[samplers.length][];
-            this.x = x;
-            this.y = y;
-            this.z = z;
-        }
-
-        @Override
-        public float[] array(int coordinate) {
-            float[] values = elements[coordinate];
-            if (values == null) {
-                values = new float[PREPARE_SPECIES.length()];
-                values[0] = samplers[coordinate].sample(context, x, y, z);
-                Arrays.fill(values, 1, values.length, Float.NaN);
-                elements[coordinate] = values;
-            }
-            return values;
-        }
-    }
-
-    /**
-     * Caller-owned scratch bound to one compiled spline and used by one thread at a time. Allocates
-     * classification scratch and the shared result array, retaining them and the input adapter
-     * across calls. Computed results are never cached between calls, and the borrowed input
-     * arrays are detached when each call finishes.
+     * Caller-owned scratch bound to one compiled spline and used by one thread at a time.
+     * Retains classification scratch and the shared result array across calls. Each call
+     * releases its references to the borrowed coordinate arrays.
      */
     public static final class Workspace {
         private final BatchedSpline owner;
-        private final PrefilledCoordinates prefilledCoordinates = new PrefilledCoordinates();
         private final Evaluation evaluation;
 
         private Workspace(BatchedSpline owner, int[] gatherIndices) {
             this.owner = owner;
-            evaluation = new Evaluation(owner, owner.batchCapacity, gatherIndices);
+            evaluation = new Evaluation(owner, gatherIndices);
         }
     }
 
@@ -682,28 +549,24 @@ public final class BatchedSpline implements Sampler {
      * Advancing a batch resets the flags. Both passes write every valid position for marked nodes.
      */
     private static final class Evaluation {
-        private Coordinates coordinates;
-        private final int capacity;
+        private float[][] coordinates;
         private long requested;
         private final byte[] bucketIds;
         private final int[] gatherIndices;
         private final float[] values;
         private int base;
+        private int sampleCount;
 
-        private Evaluation(BatchedSpline owner, int capacity) {
-            this(owner, capacity, new int[PREPARE_INT_SPECIES.length()]);
-        }
-
-        private Evaluation(BatchedSpline owner, int capacity, int[] gatherIndices) {
-            this.capacity = capacity;
+        private Evaluation(BatchedSpline owner, int[] gatherIndices) {
             final int nodeCount = owner.executionOrder.length;
             this.bucketIds = new byte[Math.multiplyExact(nodeCount, Long.SIZE)];
             this.gatherIndices = gatherIndices;
             this.values = new float[owner.resultStorageLength];
         }
 
-        private void begin(int base) {
+        private void begin(int base, int sampleCount) {
             this.base = base;
+            this.sampleCount = sampleCount;
             requested = 0L;
         }
 
