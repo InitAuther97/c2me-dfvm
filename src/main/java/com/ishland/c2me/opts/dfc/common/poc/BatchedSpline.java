@@ -30,12 +30,10 @@ import java.util.function.Function;
  * <p>Coordinates are filled lazily for the entire region, as in Minecraft's batch strategy.
  * Spline evaluation uses chunks of at most 64 positions. A synthetic lower knot marks lower
  * extrapolation when needed. The last real knot marks upper extrapolation. Construction schedules
- * children before parents to minimize peak live spline results. Each chunk first propagates
- * requested positions from parents to children and records an 8-bit left-endpoint index for each
- * requested point. The evaluation pass loads endpoint values at the same position and writes
- * each result into a reusable 64-float slot. Shared children compute each requested position
- * once, including NaNs.
- * Chunk-relative long masks preserve input and output positions without grouping or compaction.
+ * children before parents to minimize peak live spline results. Preparation marks a child for the
+ * whole batch as soon as any position selects it. Each marked spline records an 8-bit left-endpoint
+ * index for every valid position. Evaluation runs each marked spline once per batch and writes
+ * its results at the same positions in a reusable 64-float slot.
  * Each spline supports up to 256 endpoint slots, including the optional lower marker.
  * The compiled graph supports up to 65,535 nodes and 64 result slots. Endpoint tables store
  * non-NaN constants and quiet NaNs carrying a 16-bit child ID and a 6-bit result slot.
@@ -46,8 +44,8 @@ import java.util.function.Function;
  *
  * <p>Compilation snapshots spline tables. Callers can retain a {@link Workspace} for repeated
  * prefilled evaluations. Otherwise, evaluation scratch is local to each call. Scratch is bounded
- * by the chunk size and compiled spline graph rather than the whole region. Requested-position
- * masks reset for every chunk; values never carry over between calls.
+ * by the chunk size and compiled spline graph rather than the whole region. Batch request flags
+ * reset before each batch.
  * Coordinate buffers remain live until {@link #fill} finishes. This class is standalone and
  * does not replace Minecraft's spline sampler or participate in IR lowering.
  */
@@ -307,36 +305,29 @@ public final class BatchedSpline implements Sampler {
     }
 
     private void execute(Evaluation evaluation, int count) {
-        // Callers provide 1..64 positions; keep exactly that many low bits set.
-        evaluation.requested[root.id] = -1L >>> (Long.SIZE - count);
+        evaluation.markRequested(root.id);
         // Reverse topological order collects every parent's requests before visiting a child.
         for (int i = executionOrder.length - 1; i >= 0; i--) {
             final Node node = executionOrder[i];
-            final long requested = evaluation.requested[node.id];
-            if (requested != 0L) prepare(node, evaluation, requested);
+            if (evaluation.isRequested(node.id)) prepare(node, evaluation, count);
         }
         // Every selected endpoint result is now scheduled before the parent that loads it.
         for (Node node : executionOrder) {
-            final long requested = evaluation.requested[node.id];
-            if (requested != 0L) evaluate(node, evaluation, requested);
+            if (evaluation.isRequested(node.id)) evaluate(node, evaluation, count);
         }
     }
 
-    private void prepare(Node node, Evaluation evaluation, long requested) {
+    private void prepare(Node node, Evaluation evaluation, int count) {
         final float[] coordinateElements = evaluation.coordinates.array(node.coordinate);
         final int[] gatherIndices = evaluation.gatherIndices;
+        final byte[] endpointIndices = evaluation.endpointIndices;
         final int endpointOffset = node.id * Long.SIZE;
         final int laneCount = PREPARE_INT_SPECIES.length();
-        final long groupMask = (1L << laneCount) - 1L;
         final int loopTrip = Integer.SIZE - Integer.numberOfLeadingZeros(node.lastEndpoint);
         final IntVector firstKnot = IntVector.zero(PREPARE_INT_SPECIES);
         final IntVector lastKnot = IntVector.broadcast(PREPARE_INT_SPECIES, node.lastEndpoint);
 
-        int groupBase = 0;
-        for (long remaining = requested; remaining != 0L; remaining >>>= laneCount, groupBase += laneCount) {
-            final int groupRequests = (int) (remaining & groupMask);
-            if (groupRequests == 0) continue;
-
+        for (int groupBase = 0; groupBase < count; groupBase += laneCount) {
             final FloatVector inputs = FloatVector.fromArray(PREPARE_SPECIES, coordinateElements,
                     evaluation.base + groupBase);
 
@@ -345,7 +336,7 @@ public final class BatchedSpline implements Sampler {
             for (int i = 0; i < loopTrip; i++) {
                 final IntVector middle = left.add(right).add(1).lanewise(VectorOperators.LSHR, 1);
                 middle.intoArray(gatherIndices, 0);
-                // Every midpoint is a valid knot index, including in inactive lanes.
+                // Every midpoint is a valid knot index, including in padding lanes.
                 final FloatVector locations = FloatVector.fromArray(PREPARE_SPECIES, node.locations,
                         0, gatherIndices, 0);
                 final VectorMask<Integer> goLeft = inputs.compare(VectorOperators.LT, locations).cast(PREPARE_INT_SPECIES);
@@ -353,34 +344,29 @@ public final class BatchedSpline implements Sampler {
                 left = middle.blend(left, goLeft);
             }
             final ByteVector ranges = (ByteVector) left.convertShape(VectorOperators.I2B, ByteVector.SPECIES_64, 0);
-            final int rangeOffset = endpointOffset + groupBase;
             // Each eight-byte group fits in its node's 64-byte row, including a short batch.
-            ranges.intoArray(evaluation.endpointIndices, rangeOffset);
+            ranges.intoArray(endpointIndices, endpointOffset + groupBase);
+        }
 
-            for (int lanes = groupRequests; lanes != 0; lanes &= lanes - 1) {
-                final int lane = Integer.numberOfTrailingZeros(lanes);
-                final int position = groupBase + lane;
-                final int range = Byte.toUnsignedInt(evaluation.endpointIndices[rangeOffset + lane]);
+        for (int position = 0; position < count; position++) {
+            final int range = Byte.toUnsignedInt(endpointIndices[endpointOffset + position]);
 
-                // Extrapolation depends only on the first or last real knot.
-                final int leftEndpoint = Math.max(range, node.firstEndpoint);
-                final int rightEndpoint = Math.min(range + 1, node.lastEndpoint);
-                final int leftChild = childId(node.endpointValues[leftEndpoint]);
-                final int rightChild = childId(node.endpointValues[rightEndpoint]);
-                final long bit = 1L << position;
-                if (leftChild >= 0) evaluation.requested[leftChild] |= bit;
-                if (rightChild >= 0 && rightChild != leftChild) evaluation.requested[rightChild] |= bit;
-            }
+            // Extrapolation depends only on the first or last real knot.
+            final int leftEndpoint = Math.max(range, node.firstEndpoint);
+            final int rightEndpoint = Math.min(range + 1, node.lastEndpoint);
+            final int leftChild = childId(node.endpointValues[leftEndpoint]);
+            final int rightChild = childId(node.endpointValues[rightEndpoint]);
+            if (leftChild >= 0) evaluation.markRequested(leftChild);
+            if (rightChild >= 0) evaluation.markRequested(rightChild);
         }
     }
 
-    private void evaluate(Node node, Evaluation evaluation, long requested) {
+    private void evaluate(Node node, Evaluation evaluation, int count) {
         final float[] coordinateElements = evaluation.coordinates.array(node.coordinate);
         final float[] values = evaluation.values;
         final int endpointOffset = node.id * Long.SIZE;
         final int resultOffset = slotOffset(node.resultSlot);
-        for (long remaining = requested; remaining != 0L; remaining &= remaining - 1L) {
-            final int position = Long.numberOfTrailingZeros(remaining);
+        for (int position = 0; position < count; position++) {
             final int range = Byte.toUnsignedInt(evaluation.endpointIndices[endpointOffset + position]);
             final int inputIndex = evaluation.base + position;
             final float input = coordinateElements[inputIndex];
@@ -628,14 +614,14 @@ public final class BatchedSpline implements Sampler {
     }
 
     /**
-     * Execution context shared by both passes. Each node has a request mask and a 64-byte row
+     * Execution context shared by both passes. Each node has a batch request flag and a 64-byte row
      * of endpoint indices. Only live numerical results occupy the reusable slots in values.
-     * Advancing a chunk resets masks. Both passes overwrite every requested position.
+     * Advancing a batch resets the flags. Both passes write every valid position for marked nodes.
      */
     private static final class Evaluation {
         private Coordinates coordinates;
         private final int capacity;
-        private final long[] requested;
+        private final int[] requested;
         private final byte[] endpointIndices;
         private final int[] gatherIndices;
         private final float[] values;
@@ -647,15 +633,25 @@ public final class BatchedSpline implements Sampler {
 
         private Evaluation(BatchedSpline owner, int capacity, int[] gatherIndices) {
             this.capacity = capacity;
-            this.requested = new long[owner.executionOrder.length];
-            this.endpointIndices = new byte[Math.multiplyExact(requested.length, Long.SIZE)];
+            final int nodeCount = owner.executionOrder.length;
+            this.requested = new int[Math.ceilDiv(nodeCount, Integer.SIZE)];
+            this.endpointIndices = new byte[Math.multiplyExact(nodeCount, Long.SIZE)];
             this.gatherIndices = gatherIndices;
             this.values = new float[owner.resultStorageLength];
         }
 
         private void begin(int base) {
             this.base = base;
-            Arrays.fill(requested, 0L);
+            Arrays.fill(requested, 0);
+        }
+
+        // An int shift uses the low five bits of the node ID within each word.
+        private void markRequested(int nodeId) {
+            requested[nodeId >>> 5] |= 1 << nodeId;
+        }
+
+        private boolean isRequested(int nodeId) {
+            return (requested[nodeId >>> 5] & (1 << nodeId)) != 0;
         }
     }
 }
