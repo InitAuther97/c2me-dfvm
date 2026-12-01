@@ -32,7 +32,7 @@ import java.util.function.Function;
  * soon as any position selects it. Each marked spline records an 8-bit bucket for every valid
  * position. Buckets 254 and 255 select left and right extrapolation. Evaluation runs each marked
  * spline once per batch and writes its results at the same positions in a reusable 64-float slot.
- * Each spline supports up to 254 locations.
+ * Each spline supports up to 255 locations.
  * The compiled graph supports up to 65,535 nodes and 64 result slots. Endpoint tables store
  * non-NaN constants and quiet NaNs carrying a 16-bit child ID and a 6-bit result slot.
  * Coordinate reads require backing arrays exposed by the SampleBuffer accessor mixin or a
@@ -327,7 +327,7 @@ public final class BatchedSpline implements Sampler {
         final IntVector rightExtrapolation = ByteVector.broadcast(ByteVector.SPECIES_64, (byte) -1)
                 .convertShape(VectorOperators.ZERO_EXTEND_B2I, PREPARE_INT_SPECIES, 0)
                 .reinterpretAsInts();
-
+        final LongVector accumulator = LongVector.zero(LongVector.SPECIES_256);
         for (int groupBase = 0; groupBase < count; groupBase += laneCount) {
             final FloatVector inputs = FloatVector.fromArray(PREPARE_SPECIES, coordinateElements,
                     evaluation.base + groupBase);
