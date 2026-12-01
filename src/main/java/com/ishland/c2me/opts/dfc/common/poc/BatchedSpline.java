@@ -22,8 +22,9 @@ import java.util.function.Consumer;
  * <p>Execution takes whole vector groups in batches of at most 64 positions.
  * Construction schedules children before parents to minimize peak live spline results.
  * Preparation marks a child for the whole batch as
- * soon as any position selects it. Each marked spline records an 8-bit bucket for every valid
- * position. The last knot's index selects right extrapolation. A spline reserves bucket 255 for
+ * soon as any position selects it. A single-knot spline always selects its sole endpoint.
+ * Other marked splines record an 8-bit bucket for every valid position.
+ * The last knot's index selects right extrapolation. A spline reserves bucket 255 for
  * left extrapolation when its coordinate's range can fall below the first knot. Evaluation runs
  * each marked spline once per batch and writes its results in a reusable 64-float slot.
  * Each spline supports up to 256 locations, or 255 with left extrapolation.
@@ -242,7 +243,12 @@ public final class BatchedSpline {
         }
         // Every selected endpoint result is now scheduled before the parent that loads it.
         for (Node node : executionOrder) {
-            if (evaluation.isRequested(node.id)) evaluate(node, evaluation, sampleCount);
+            if (!evaluation.isRequested(node.id)) continue;
+            if (node instanceof Node1) {
+                evaluateSingleKnot(node, evaluation, sampleCount);
+            } else {
+                evaluate(node, evaluation, sampleCount);
+            }
         }
     }
 
@@ -296,9 +302,6 @@ public final class BatchedSpline {
             final VectorMask<Integer> aboveLast = left
                     .compare(VectorOperators.EQ, node.lastEndpoint);
             final VectorMask<Integer> extMask = belowFirst.or(aboveLast);
-            final IntVector extrapolation = extMask
-                    .toVector()
-                    .reinterpretAsInts();
             // We need left side node index
             // Using left automatically deals with endpoint selection
             // right and left extrapolation all picks their respective bucket
@@ -347,9 +350,16 @@ public final class BatchedSpline {
         return bucket == LEFT_EXTRAPOLATION ? 0 : -1;
     }
 
-    private static void markEndpointRequested(Evaluation evaluation, float endpoint) {
-        final int child = childId(endpoint);
-        if (child >= 0) evaluation.markRequested(child);
+    private static void evaluateSingleKnot(Node node, Evaluation evaluation, int count) {
+        final float[] coordinateElements = evaluation.coordinates[node.coordinate];
+        final float[] values = evaluation.values;
+        final int base = evaluation.base;
+        final int resultOffset = slotOffset(node.resultSlot);
+        final float endpointValue = node.endpointValues[0];
+        for (int position = 0; position < count; position++) {
+            final float value = loadEndpoint(endpointValue, values, position);
+            values[resultOffset + position] = outside(node, 0, coordinateElements[base + position], value);
+        }
     }
 
     private void evaluate(Node node, Evaluation evaluation, int count) {
@@ -392,12 +402,12 @@ public final class BatchedSpline {
     }
 
     /**
-     * Compiled multipoint spline description shared by all evaluations. The location, derivative,
+     * Compiled spline description shared by all evaluations. The location, derivative,
      * and value tables share endpoint indices. The value table holds constants and quiet NaNs
      * encoding child references. The node ID indexes classification scratch. The scheduler assigns
      * the result slot during construction.
      */
-    private abstract static sealed class Node permits Node8, Node16, NodeMulti {
+    private abstract static sealed class Node permits Node1, Node8, Node16, NodeMulti {
         private final int id;
         private final int coordinate;
         private final float[] locations;
@@ -420,6 +430,9 @@ public final class BatchedSpline {
 
         private static Node create(int id, int coordinate, float[] locations, float[] derivatives,
                                    float[] endpointValues, boolean mayExtrapolateLeft) {
+            if (locations.length == 1) {
+                return new Node1(id, coordinate, locations, derivatives, endpointValues, mayExtrapolateLeft);
+            }
             if (locations.length <= 8) {
                 return new Node8(id, coordinate, locations, derivatives, endpointValues, mayExtrapolateLeft);
             }
@@ -430,6 +443,23 @@ public final class BatchedSpline {
         }
 
         abstract void prepare(Evaluation evaluation, int batchCount);
+    }
+
+    /** A single knot selects the same endpoint on both sides of its location. */
+    private static final class Node1 extends Node {
+        private final long childRequest;
+
+        private Node1(int id, int coordinate, float[] locations, float[] derivatives,
+                      float[] endpointValues, boolean mayExtrapolateLeft) {
+            super(id, coordinate, locations, derivatives, endpointValues, mayExtrapolateLeft);
+            final int child = childId(endpointValues[0]);
+            this.childRequest = child < 0 ? 0L : 1L << child;
+        }
+
+        @Override
+        void prepare(Evaluation evaluation, int batchCount) {
+            evaluation.requested |= childRequest;
+        }
     }
 
     private static final class Node8 extends Node {
@@ -546,7 +576,8 @@ public final class BatchedSpline {
     /**
      * Execution context shared by both passes. Each node has one bit in the request mask and a 64-byte row
      * of bucket IDs. Only live numerical results occupy the reusable slots in values.
-     * Advancing a batch resets the flags. Both passes write every valid position for marked nodes.
+     * Advancing a batch resets the flags. Classification writes buckets for marked multi-knot nodes.
+     * Evaluation writes a result for every valid position of each marked node.
      */
     private static final class Evaluation {
         private float[][] coordinates;
