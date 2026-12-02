@@ -237,13 +237,24 @@ public final class BatchedSpline {
         }
         evaluation.markRequested(root.id);
         // Reverse topological order collects every parent's requests before visiting a child.
-        for (int i = executionOrder.length - 1; i >= 0; i--) {
-            final Node node = executionOrder[i];
-            if (evaluation.isRequested(node.id)) node.prepare(evaluation, batchCount);
-        }
+        long requested;
+        int index;
+
+        index = root.id;
+        do {
+            requested = evaluation.requested;
+            requested &= -1L << index;
+            requested ^= 1L << index;
+            executionOrder[index].prepare(evaluation, batchCount);
+            index = Long.numberOfTrailingZeros(requested);
+        } while (requested != 0L);
+
         // Every selected endpoint result is now scheduled before the parent that loads it.
-        for (Node node : executionOrder) {
-            if (!evaluation.isRequested(node.id)) continue;
+        requested = evaluation.requested;
+        while (requested != 0L) {
+            index = Long.numberOfLeadingZeros(requested);
+            requested ^= 1L << 63 - index;
+            Node node = executionOrder[index];
             if (node instanceof Node1) {
                 evaluateSingleKnot(node, evaluation, sampleCount);
             } else {
@@ -292,7 +303,7 @@ public final class BatchedSpline {
             final ByteVector bucketBytes = (ByteVector) index.convertShape(VectorOperators.I2B, ByteVector.SPECIES_64, 0);
             // Each eight-byte group fits in its node's 64-byte row, including a short batch.
             bucketBytes.intoArray(bucketIds, bucketOffset + groupBase);
-
+            if (!node.anyChildren) continue;
             // InitAuther97: For NaN input, never trust them
             final VectorMask<Integer> inputNaN = inputs
                     .test(VectorOperators.IS_NAN)
@@ -414,35 +425,37 @@ public final class BatchedSpline {
         private final float[] derivatives;
         private final float[] endpointValues;
         private final int lastEndpoint;
-        private final boolean mayExtrapolateLeft;
+        private final boolean anyChildren;
         private int resultSlot;
 
         private Node(int id, int coordinate, float[] locations, float[] derivatives,
-                     float[] endpointValues, boolean mayExtrapolateLeft) {
+                     float[] endpointValues, boolean anyChildren) {
             this.id = id;
             this.coordinate = coordinate;
             this.locations = locations;
             this.derivatives = derivatives;
             this.endpointValues = endpointValues;
             this.lastEndpoint = locations.length - 1;
-            this.mayExtrapolateLeft = mayExtrapolateLeft;
+            this.anyChildren = anyChildren;
         }
 
         private static Node create(int id, int coordinate, float[] locations, float[] derivatives,
-                                   float[] endpointValues, boolean mayExtrapolateLeft) {
+                                   float[] endpointValues, boolean anyChildren) {
             if (locations.length == 1) {
-                return new Node1(id, coordinate, locations, derivatives, endpointValues, mayExtrapolateLeft);
+                return new Node1(id, coordinate, locations, derivatives, endpointValues, anyChildren);
             }
             if (locations.length <= 8) {
-                return new Node8(id, coordinate, locations, derivatives, endpointValues, mayExtrapolateLeft);
+                return new Node8(id, coordinate, locations, derivatives, endpointValues, anyChildren);
             }
             if (locations.length <= 16) {
-                return new Node16(id, coordinate, locations, derivatives, endpointValues, mayExtrapolateLeft);
+                return new Node16(id, coordinate, locations, derivatives, endpointValues, anyChildren);
             }
-            return new NodeMulti(id, coordinate, locations, derivatives, endpointValues, mayExtrapolateLeft);
+            return new NodeMulti(id, coordinate, locations, derivatives, endpointValues, anyChildren);
         }
 
-        abstract void prepare(Evaluation evaluation, int batchCount);
+        void prepare(Evaluation evaluation, int batchCount) {
+            BatchedSpline.prepare(this, evaluation, batchCount);
+        }
     }
 
     /** A single knot selects the same endpoint on both sides of its location. */
@@ -450,8 +463,8 @@ public final class BatchedSpline {
         private final long childRequest;
 
         private Node1(int id, int coordinate, float[] locations, float[] derivatives,
-                      float[] endpointValues, boolean mayExtrapolateLeft) {
-            super(id, coordinate, locations, derivatives, endpointValues, mayExtrapolateLeft);
+                      float[] endpointValues, boolean anyChildren) {
+            super(id, coordinate, locations, derivatives, endpointValues, anyChildren);
             final int child = childId(endpointValues[0]);
             this.childRequest = child < 0 ? 0L : 1L << child;
         }
@@ -464,37 +477,22 @@ public final class BatchedSpline {
 
     private static final class Node8 extends Node {
         private Node8(int id, int coordinate, float[] locations, float[] derivatives,
-                      float[] endpointValues, boolean mayExtrapolateLeft) {
-            super(id, coordinate, locations, derivatives, endpointValues, mayExtrapolateLeft);
-        }
-
-        @Override
-        void prepare(Evaluation evaluation, int batchCount) {
-            BatchedSpline.prepare(this, evaluation, batchCount);
+                      float[] endpointValues, boolean anyChildren) {
+            super(id, coordinate, locations, derivatives, endpointValues, anyChildren);
         }
     }
 
     private static final class Node16 extends Node {
         private Node16(int id, int coordinate, float[] locations, float[] derivatives,
-                       float[] endpointValues, boolean mayExtrapolateLeft) {
-            super(id, coordinate, locations, derivatives, endpointValues, mayExtrapolateLeft);
-        }
-
-        @Override
-        void prepare(Evaluation evaluation, int batchCount) {
-            BatchedSpline.prepare(this, evaluation, batchCount);
+                       float[] endpointValues, boolean anyChildren) {
+            super(id, coordinate, locations, derivatives, endpointValues, anyChildren);
         }
     }
 
     private static final class NodeMulti extends Node {
         private NodeMulti(int id, int coordinate, float[] locations, float[] derivatives,
-                          float[] endpointValues, boolean mayExtrapolateLeft) {
-            super(id, coordinate, locations, derivatives, endpointValues, mayExtrapolateLeft);
-        }
-
-        @Override
-        void prepare(Evaluation evaluation, int batchCount) {
-            BatchedSpline.prepare(this, evaluation, batchCount);
+                          float[] endpointValues, boolean anyChildren) {
+            super(id, coordinate, locations, derivatives, endpointValues, anyChildren);
         }
     }
 
@@ -534,6 +532,7 @@ public final class BatchedSpline {
                     if (count > maxLocations) {
                         throw new IllegalArgumentException("Spline exceeds " + maxLocations + " locations");
                     }
+                    boolean anyChildren = false;
                     final float[] endpointValues = new float[count];
                     for (int i = 0; i < count; i++) {
                         final Spline<I> value = values.get(i);
@@ -542,14 +541,14 @@ public final class BatchedSpline {
                         } else {
                             // The scheduler fills in the result slot.
                             endpointValues[i] = encodeEndpoint(compile(value).id, 0);
+                            anyChildren = true;
                         }
                     }
                     final int id = compiledNodes.size();
                     if (id >= MAX_NODES) {
                         throw new IllegalArgumentException("Spline exceeds " + MAX_NODES + " compiled nodes");
                     }
-                    node = Node.create(id, coordinateIndex, locations.clone(), derivatives.clone(), endpointValues,
-                            mayExtrapolateLeft);
+                    node = Node.create(id, coordinateIndex, locations.clone(), derivatives.clone(), endpointValues, anyChildren);
                 }
             }
             nodes.put(spline, node);
