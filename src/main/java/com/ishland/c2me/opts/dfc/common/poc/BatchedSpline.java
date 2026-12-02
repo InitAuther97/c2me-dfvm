@@ -376,14 +376,13 @@ public final class BatchedSpline {
             final int bucketOffset = id * Long.SIZE;
             final int laneCount = PREPARE_INT_SPECIES.length();
             final int lastEndpoint = derivatives.length - 1;
-            final int loopTrip = Integer.SIZE - Integer.numberOfLeadingZeros(lastEndpoint);
             final IntVector lastKnot = IntVector.broadcast(PREPARE_INT_SPECIES, lastEndpoint);
             LongVector acc = LongVector.zero(LongVector.SPECIES_256);
             for (int group = 0; group < batchCount; group++) {
                 final int groupBase = group * laneCount;
                 final FloatVector inputs = FloatVector.fromArray(PREPARE_SPECIES, coordinates,
                         evaluation.base + groupBase);
-                final IntVector left = findLeftKnot(inputs, locationTable, lastKnot, loopTrip);
+                final IntVector left = findLeftKnot(inputs, locationTable, lastKnot, lastEndpoint);
                 final VectorMask<Integer> belowFirst = inputs.compare(VectorOperators.LT, firstLocation)
                         .cast(PREPARE_INT_SPECIES);
                 storeBuckets(evaluation.bucketIds, bucketOffset + groupBase, left, belowFirst);
@@ -415,13 +414,12 @@ public final class BatchedSpline {
             final int bucketOffset = id * Long.SIZE;
             final int laneCount = PREPARE_INT_SPECIES.length();
             final int lastEndpoint = derivatives.length - 1;
-            final int loopTrip = Integer.SIZE - Integer.numberOfLeadingZeros(lastEndpoint);
             final IntVector lastKnot = IntVector.broadcast(PREPARE_INT_SPECIES, lastEndpoint);
             for (int group = 0; group < batchCount; group++) {
                 final int groupBase = group * laneCount;
                 final FloatVector inputs = FloatVector.fromArray(PREPARE_SPECIES, coordinates,
                         evaluation.base + groupBase);
-                final IntVector left = findLeftKnot(inputs, locationTable, lastKnot, loopTrip);
+                final IntVector left = findLeftKnot(inputs, locationTable, lastKnot, lastEndpoint);
                 final VectorMask<Integer> belowFirst = inputs.compare(VectorOperators.LT, firstLocation)
                         .cast(PREPARE_INT_SPECIES);
                 storeBuckets(evaluation.bucketIds, bucketOffset + groupBase, left, belowFirst);
@@ -429,10 +427,10 @@ public final class BatchedSpline {
         }
 
         private static IntVector findLeftKnot(FloatVector inputs, IntVector locationTable,
-                                              IntVector lastKnot, int loopTrip) {
+                                              IntVector lastKnot, int initialSearchBit) {
             IntVector left = IntVector.zero(PREPARE_INT_SPECIES);
             IntVector right = lastKnot;
-            for (int i = 0; i < loopTrip; i++) {
+            for (int bits = initialSearchBit; bits != 0; bits >>>= 1) {
                 final IntVector middle = left.add(right).add(1).lanewise(VectorOperators.LSHR, 1);
                 final FloatVector pivot = middle.selectFrom(locationTable).reinterpretAsFloats();
                 final VectorMask<Integer> goLeft = inputs.compare(VectorOperators.LT, pivot).cast(PREPARE_INT_SPECIES);
@@ -460,14 +458,13 @@ public final class BatchedSpline {
             final float[] coordinates = evaluation.coordinates[coordinate];
             final int bucketOffset = id * Long.SIZE;
             final int lastEndpoint = derivatives.length - 1;
-            final int loopTrip = Integer.SIZE - Integer.numberOfLeadingZeros(lastEndpoint);
             final IntVector lastKnot = IntVector.broadcast(PREPARE_INT_SPECIES, lastEndpoint);
             LongVector acc = LongVector.zero(LongVector.SPECIES_256);
             for (int group = 0; group < batchCount; group++) {
                 final int groupBase = group * laneCount;
                 final FloatVector inputs = FloatVector.fromArray(PREPARE_SPECIES, coordinates,
                         evaluation.base + groupBase);
-                final IntVector left = findLeftKnot(inputs, locationsLow, locationsHigh, lastKnot, loopTrip);
+                final IntVector left = findLeftKnot(inputs, locationsLow, locationsHigh, lastKnot, lastEndpoint);
                 final VectorMask<Integer> belowFirst = inputs.compare(VectorOperators.LT, firstLocation)
                         .cast(PREPARE_INT_SPECIES);
                 storeBuckets(evaluation.bucketIds, bucketOffset + groupBase, left, belowFirst);
@@ -497,13 +494,12 @@ public final class BatchedSpline {
             final float[] coordinates = evaluation.coordinates[coordinate];
             final int bucketOffset = id * Long.SIZE;
             final int lastEndpoint = derivatives.length - 1;
-            final int loopTrip = Integer.SIZE - Integer.numberOfLeadingZeros(lastEndpoint);
             final IntVector lastKnot = IntVector.broadcast(PREPARE_INT_SPECIES, lastEndpoint);
             for (int group = 0; group < batchCount; group++) {
                 final int groupBase = group * laneCount;
                 final FloatVector inputs = FloatVector.fromArray(PREPARE_SPECIES, coordinates,
                         evaluation.base + groupBase);
-                final IntVector left = findLeftKnot(inputs, locationsLow, locationsHigh, lastKnot, loopTrip);
+                final IntVector left = findLeftKnot(inputs, locationsLow, locationsHigh, lastKnot, lastEndpoint);
                 final VectorMask<Integer> belowFirst = inputs.compare(VectorOperators.LT, firstLocation)
                         .cast(PREPARE_INT_SPECIES);
                 storeBuckets(evaluation.bucketIds, bucketOffset + groupBase, left, belowFirst);
@@ -511,10 +507,10 @@ public final class BatchedSpline {
         }
 
         private static IntVector findLeftKnot(FloatVector inputs, IntVector locationsLow, IntVector locationsHigh,
-                                              IntVector lastKnot, int loopTrip) {
+                                              IntVector lastKnot, int initialSearchBit) {
             IntVector left = IntVector.zero(PREPARE_INT_SPECIES);
             IntVector right = lastKnot;
-            for (int i = 0; i < loopTrip; i++) {
+            for (int bits = initialSearchBit; bits != 0; bits >>>= 1) {
                 final IntVector middle = left.add(right).add(1).lanewise(VectorOperators.LSHR, 1);
                 final FloatVector pivot = select(middle, locationsLow, locationsHigh).reinterpretAsFloats();
                 final VectorMask<Integer> goLeft = inputs.compare(VectorOperators.LT, pivot).cast(PREPARE_INT_SPECIES);
@@ -544,14 +540,13 @@ public final class BatchedSpline {
             final int bucketOffset = id * Long.SIZE;
             final int laneCount = PREPARE_INT_SPECIES.length();
             final int lastEndpoint = endpointValues.length - 1;
-            final int loopTrip = Integer.SIZE - Integer.numberOfLeadingZeros(lastEndpoint);
             final IntVector lastKnot = IntVector.broadcast(PREPARE_INT_SPECIES, lastEndpoint);
             LongVector acc = LongVector.zero(LongVector.SPECIES_256);
             for (int group = 0; group < batchCount; group++) {
                 final int groupBase = group * laneCount;
                 final FloatVector inputs = FloatVector.fromArray(PREPARE_SPECIES, coordinates,
                         evaluation.base + groupBase);
-                final IntVector left = findLeftKnot(inputs, locations, gatherIndices, lastKnot, loopTrip);
+                final IntVector left = findLeftKnot(inputs, locations, gatherIndices, lastKnot, lastEndpoint);
                 final VectorMask<Integer> belowFirst = inputs.compare(VectorOperators.LT, locations[0])
                         .cast(PREPARE_INT_SPECIES);
                 storeBuckets(evaluation.bucketIds, bucketOffset + groupBase, left, belowFirst);
@@ -582,13 +577,12 @@ public final class BatchedSpline {
             final int bucketOffset = id * Long.SIZE;
             final int laneCount = PREPARE_INT_SPECIES.length();
             final int lastEndpoint = locations.length - 1;
-            final int loopTrip = Integer.SIZE - Integer.numberOfLeadingZeros(lastEndpoint);
             final IntVector lastKnot = IntVector.broadcast(PREPARE_INT_SPECIES, lastEndpoint);
             for (int group = 0; group < batchCount; group++) {
                 final int groupBase = group * laneCount;
                 final FloatVector inputs = FloatVector.fromArray(PREPARE_SPECIES, coordinates,
                         evaluation.base + groupBase);
-                final IntVector left = findLeftKnot(inputs, locations, gatherIndices, lastKnot, loopTrip);
+                final IntVector left = findLeftKnot(inputs, locations, gatherIndices, lastKnot, lastEndpoint);
                 final VectorMask<Integer> belowFirst = inputs.compare(VectorOperators.LT, locations[0])
                         .cast(PREPARE_INT_SPECIES);
                 storeBuckets(evaluation.bucketIds, bucketOffset + groupBase, left, belowFirst);
@@ -596,10 +590,11 @@ public final class BatchedSpline {
         }
 
         private static IntVector findLeftKnot(FloatVector inputs, float[] locations, int[] gatherIndices,
-                                              IntVector lastKnot, int loopTrip) {
+                                              IntVector lastKnot, int initialSearchBit) {
             IntVector left = IntVector.zero(PREPARE_INT_SPECIES);
             IntVector right = lastKnot;
-            for (int i = 0; i < loopTrip; i++) {
+            // Shift through the same number of steps to avoid C2's counted-loop unrolling.
+            for (int bit = initialSearchBit; bit != 0; bit >>>= 1) {
                 final IntVector middle = left.add(right).add(1).lanewise(VectorOperators.LSHR, 1);
                 middle.intoArray(gatherIndices, 0);
                 // Every midpoint is a valid knot index, including in padding lanes.

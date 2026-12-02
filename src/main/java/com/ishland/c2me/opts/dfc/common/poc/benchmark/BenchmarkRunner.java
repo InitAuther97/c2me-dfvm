@@ -159,15 +159,18 @@ public final class BenchmarkRunner {
                     verify(benchmark, reference.name, expected, logger);
                 }
             }
+            /*
             try {
                 PROFILER.execute("start,event=cpu");
             } catch (IOException e) {
                 throw new UncheckedIOException(e);
             }
+            */
             for (int round = 0; round < config.measurementIterations; round++) {
                 measurements.add(runAndLogIteration("measurement", round, config.measurementIterations, benchmark,
                         config.measurementIterationTime, config.operationsPerBatch, counters, logger));
             }
+            /*
             try {
                 String result = PROFILER.execute("dump,flat=25");
                 Files.writeString(config.reportDir.resolve(benchmark.name), result);
@@ -175,6 +178,7 @@ public final class BenchmarkRunner {
             } catch (IOException e) {
                 throw new RuntimeException(e);
             }
+             */
             final Result result = new Result(benchmark.name, measurements);
             double min = Double.POSITIVE_INFINITY;
             double max = 0;
