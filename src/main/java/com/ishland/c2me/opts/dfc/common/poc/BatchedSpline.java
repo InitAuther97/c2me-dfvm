@@ -20,7 +20,8 @@ import java.util.function.Consumer;
  * their parent's tables, and a {@link Spline.FixedFloatFunction} root is rejected.
  *
  * <p>Execution takes whole vector groups in batches of at most 64 positions.
- * Construction schedules children before parents to minimize peak live spline results.
+ * Construction schedules children before parents to minimize peak live spline results and
+ * assigns node IDs in that order.
  * Preparation marks a child for the whole batch as
  * soon as any position selects it. A single-knot spline always selects its sole endpoint.
  * Other marked splines record an 8-bit bucket for every valid position.
@@ -81,10 +82,12 @@ public final class BatchedSpline {
             throw new IllegalArgumentException("Vector group count must be between 1 and " + DEFAULT_BATCH_SIZE);
         }
         final Builder<I> builder = new Builder<>(Objects.requireNonNull(coordinateConsumer));
-        this.root = builder.compile(Objects.requireNonNull(spline));
+        final int rootId = builder.compile(Objects.requireNonNull(spline));
         this.coordinateCount = builder.coordinateIndices.size();
         this.executionOrder = new Node[builder.compiledNodes.size()];
-        this.resultStorageLength = schedule(builder.compiledNodes, root, executionOrder);
+        this.resultStorageLength = builder.schedule(rootId, executionOrder);
+        // Every scheduled node is reachable from the root, so the root is last.
+        this.root = executionOrder[executionOrder.length - 1];
         this.batchCapacity = batchCount * PREPARE_SPECIES.length();
     }
 
@@ -99,50 +102,6 @@ public final class BatchedSpline {
 
     private static int slotOffset(int slot) {
         return slot * Long.SIZE;
-    }
-
-    /** Schedules the DAG and assigns result slots, reusing operands after their last use. */
-    private static int schedule(List<Node> nodes, Node root, Node[] executionOrder) {
-        final int nodeCount = nodes.size();
-        final BigInteger[] operands = new BigInteger[nodeCount];
-        final int[] remainingUses = new int[nodeCount];
-        for (Node node : nodes) {
-            BigInteger inputs = BigInteger.ZERO;
-            for (float endpoint : node.endpointValues) {
-                final int child = childId(endpoint);
-                if (child >= 0) {
-                    inputs = inputs.setBit(child);
-                    remainingUses[child]++;
-                }
-            }
-            if (inputs.bitCount() > MAX_RESULT_SLOTS) {
-                throw new IllegalArgumentException("Spline node needs more than " + MAX_RESULT_SLOTS + " child result slots");
-            }
-            operands[node.id] = inputs;
-        }
-
-        final int[] order = new int[nodeCount];
-        final int slotCount = RPAScheduler.schedule(operands, root.id, order);
-        if (slotCount > MAX_RESULT_SLOTS) {
-            throw new IllegalArgumentException("Spline needs " + slotCount + " result slots, exceeding " + MAX_RESULT_SLOTS);
-        }
-        long freeSlots = -1L >>> (Long.SIZE - slotCount);
-        for (int i = 0; i < order.length; i++) {
-            final Node node = nodes.get(order[i]);
-            executionOrder[i] = node;
-            // Evaluation reads the endpoints for each position before writing that position.
-            for (int j = 0; j < node.endpointValues.length; j++) {
-                final int child = childId(node.endpointValues[j]);
-                if (child >= 0) {
-                    final int slot = nodes.get(child).resultSlot;
-                    node.endpointValues[j] = encodeEndpoint(child, slot);
-                    if (--remainingUses[child] == 0) freeSlots |= 1L << slot;
-                }
-            }
-            node.resultSlot = Long.numberOfTrailingZeros(freeSlots);
-            freeSlots &= freeSlots - 1L;
-        }
-        return slotCount * Long.SIZE;
     }
 
     /**
@@ -235,26 +194,22 @@ public final class BatchedSpline {
                 || batchCount != Math.ceilDiv(sampleCount, lanes)) {
             throw new IllegalArgumentException("Execution requires aligned vector groups within the configured batch capacity");
         }
-        evaluation.markRequested(root.id);
+        long requested = 1L << root.id;
+        evaluation.requested = requested;
         // Reverse topological order collects every parent's requests before visiting a child.
-        long requested;
-        int index;
-
-        index = root.id;
-        do {
-            requested = evaluation.requested;
-            requested &= -1L << index;
-            requested ^= 1L << index;
-            executionOrder[index].prepare(evaluation, batchCount);
-            index = Long.numberOfTrailingZeros(requested);
-        } while (requested != 0L);
+        while (requested != 0L) {
+            final int id = Long.SIZE - 1 - Long.numberOfLeadingZeros(requested);
+            executionOrder[id].prepare(evaluation, batchCount);
+            // Include new requests and keep only the nodes earlier in the schedule.
+            requested = evaluation.requested & ((1L << id) - 1L);
+        }
 
         // Every selected endpoint result is now scheduled before the parent that loads it.
         requested = evaluation.requested;
         while (requested != 0L) {
-            index = Long.numberOfLeadingZeros(requested);
-            requested ^= 1L << 63 - index;
-            Node node = executionOrder[index];
+            final int id = Long.numberOfTrailingZeros(requested);
+            requested &= requested - 1L;
+            final Node node = executionOrder[id];
             if (node instanceof Node1) {
                 evaluateSingleKnot(node, evaluation, sampleCount);
             } else {
@@ -415,8 +370,7 @@ public final class BatchedSpline {
     /**
      * Compiled spline description shared by all evaluations. The location, derivative,
      * and value tables share endpoint indices. The value table holds constants and quiet NaNs
-     * encoding child references. The node ID indexes classification scratch. The scheduler assigns
-     * the result slot during construction.
+     * encoding child references. The node ID indexes execution order and classification scratch.
      */
     private abstract static sealed class Node permits Node1, Node8, Node16, NodeMulti {
         private final int id;
@@ -426,11 +380,12 @@ public final class BatchedSpline {
         private final float[] endpointValues;
         private final int lastEndpoint;
         private final boolean anyChildren;
-        private int resultSlot;
+        private final int resultSlot;
 
-        private Node(int id, int coordinate, float[] locations, float[] derivatives,
+        private Node(int id, int resultSlot, int coordinate, float[] locations, float[] derivatives,
                      float[] endpointValues, boolean anyChildren) {
             this.id = id;
+            this.resultSlot = resultSlot;
             this.coordinate = coordinate;
             this.locations = locations;
             this.derivatives = derivatives;
@@ -439,18 +394,18 @@ public final class BatchedSpline {
             this.anyChildren = anyChildren;
         }
 
-        private static Node create(int id, int coordinate, float[] locations, float[] derivatives,
+        private static Node create(int id, int resultSlot, int coordinate, float[] locations, float[] derivatives,
                                    float[] endpointValues, boolean anyChildren) {
             if (locations.length == 1) {
-                return new Node1(id, coordinate, locations, derivatives, endpointValues, anyChildren);
+                return new Node1(id, resultSlot, coordinate, locations, derivatives, endpointValues, anyChildren);
             }
             if (locations.length <= 8) {
-                return new Node8(id, coordinate, locations, derivatives, endpointValues, anyChildren);
+                return new Node8(id, resultSlot, coordinate, locations, derivatives, endpointValues, anyChildren);
             }
             if (locations.length <= 16) {
-                return new Node16(id, coordinate, locations, derivatives, endpointValues, anyChildren);
+                return new Node16(id, resultSlot, coordinate, locations, derivatives, endpointValues, anyChildren);
             }
-            return new NodeMulti(id, coordinate, locations, derivatives, endpointValues, anyChildren);
+            return new NodeMulti(id, resultSlot, coordinate, locations, derivatives, endpointValues, anyChildren);
         }
 
         void prepare(Evaluation evaluation, int batchCount) {
@@ -462,9 +417,9 @@ public final class BatchedSpline {
     private static final class Node1 extends Node {
         private final long childRequest;
 
-        private Node1(int id, int coordinate, float[] locations, float[] derivatives,
+        private Node1(int id, int resultSlot, int coordinate, float[] locations, float[] derivatives,
                       float[] endpointValues, boolean anyChildren) {
-            super(id, coordinate, locations, derivatives, endpointValues, anyChildren);
+            super(id, resultSlot, coordinate, locations, derivatives, endpointValues, anyChildren);
             final int child = childId(endpointValues[0]);
             this.childRequest = child < 0 ? 0L : 1L << child;
         }
@@ -476,45 +431,49 @@ public final class BatchedSpline {
     }
 
     private static final class Node8 extends Node {
-        private Node8(int id, int coordinate, float[] locations, float[] derivatives,
+        private Node8(int id, int resultSlot, int coordinate, float[] locations, float[] derivatives,
                       float[] endpointValues, boolean anyChildren) {
-            super(id, coordinate, locations, derivatives, endpointValues, anyChildren);
+            super(id, resultSlot, coordinate, locations, derivatives, endpointValues, anyChildren);
         }
     }
 
     private static final class Node16 extends Node {
-        private Node16(int id, int coordinate, float[] locations, float[] derivatives,
+        private Node16(int id, int resultSlot, int coordinate, float[] locations, float[] derivatives,
                        float[] endpointValues, boolean anyChildren) {
-            super(id, coordinate, locations, derivatives, endpointValues, anyChildren);
+            super(id, resultSlot, coordinate, locations, derivatives, endpointValues, anyChildren);
         }
     }
 
     private static final class NodeMulti extends Node {
-        private NodeMulti(int id, int coordinate, float[] locations, float[] derivatives,
+        private NodeMulti(int id, int resultSlot, int coordinate, float[] locations, float[] derivatives,
                           float[] endpointValues, boolean anyChildren) {
-            super(id, coordinate, locations, derivatives, endpointValues, anyChildren);
+            super(id, resultSlot, coordinate, locations, derivatives, endpointValues, anyChildren);
         }
     }
 
     /**
      * Construction-only state that deduplicates splines and coordinate functions, snapshots knot
-     * tables, and numbers each node after its children.
+     * tables, and collects dependencies using temporary IDs.
      */
     private static final class Builder<I extends ToFloatFunction<?>> {
+        private record PendingNode<I extends ToFloatFunction<?>>(
+                int coordinate, float[] locations, float[] derivatives, List<Spline<I>> values,
+                int[] childIds, BigInteger inputs, float[] endpointValues) {}
+
         private final Consumer<? super I> coordinateConsumer;
         private final Map<I, Integer> coordinateIndices = new HashMap<>();
-        private final Map<Spline<I>, Node> nodes = new HashMap<>();
-        private final ArrayList<Node> compiledNodes = new ArrayList<>();
+        private final Map<Spline<I>, Integer> nodeIds = new HashMap<>();
+        private final ArrayList<PendingNode<I>> compiledNodes = new ArrayList<>();
+        private final int[] remainingUses = new int[MAX_NODES];
 
         private Builder(Consumer<? super I> coordinateConsumer) {
             this.coordinateConsumer = coordinateConsumer;
         }
 
-        private Node compile(Spline<I> spline) {
-            final Node existing = nodes.get(spline);
+        private int compile(Spline<I> spline) {
+            final Integer existing = nodeIds.get(spline);
             if (existing != null) return existing;
-            final Node node;
-            switch (spline) {
+            final PendingNode<I> node = switch (spline) {
                 case Spline.FixedFloatFunction<I> ignored ->
                         throw new IllegalArgumentException("FixedFloatFunction cannot be compiled as a spline node; constant endpoints must be inlined");
                 case Spline.Implementation<I>(I coordinate, float[] locations, List<Spline<I>> values, float[] derivatives) -> {
@@ -532,28 +491,69 @@ public final class BatchedSpline {
                     if (count > maxLocations) {
                         throw new IllegalArgumentException("Spline exceeds " + maxLocations + " locations");
                     }
-                    boolean anyChildren = false;
-                    final float[] endpointValues = new float[count];
+                    BigInteger inputs = BigInteger.ZERO;
+                    int[] childIds = null;
                     for (int i = 0; i < count; i++) {
                         final Spline<I> value = values.get(i);
-                        if (value instanceof Spline.FixedFloatFunction<I>(float value1)) {
-                            endpointValues[i] = value1;
-                        } else {
-                            // The scheduler fills in the result slot.
-                            endpointValues[i] = encodeEndpoint(compile(value).id, 0);
-                            anyChildren = true;
-                        }
+                        if (value instanceof Spline.FixedFloatFunction<I>) continue;
+                        final int childId = compile(value);
+                        if (childIds == null) childIds = new int[count];
+                        childIds[i] = childId;
+                        inputs = inputs.setBit(childId);
+                        remainingUses[childId]++;
                     }
-                    final int id = compiledNodes.size();
-                    if (id >= MAX_NODES) {
-                        throw new IllegalArgumentException("Spline exceeds " + MAX_NODES + " compiled nodes");
+                    if (inputs.bitCount() > MAX_RESULT_SLOTS) {
+                        throw new IllegalArgumentException("Spline node needs more than " + MAX_RESULT_SLOTS + " child result slots");
                     }
-                    node = Node.create(id, coordinateIndex, locations.clone(), derivatives.clone(), endpointValues, anyChildren);
+                    yield new PendingNode<>(coordinateIndex, locations.clone(), derivatives.clone(), values,
+                            childIds, inputs, new float[count]);
                 }
+            };
+            final int id = compiledNodes.size();
+            if (id >= MAX_NODES) {
+                throw new IllegalArgumentException("Spline exceeds " + MAX_NODES + " compiled nodes");
             }
-            nodes.put(spline, node);
+            nodeIds.put(spline, id);
             compiledNodes.add(node);
-            return node;
+            return id;
+        }
+
+        /** Fills endpoint tables with final node IDs and reuses result slots after their last use. */
+        private int schedule(int rootId, Node[] executionOrder) {
+            final int nodeCount = compiledNodes.size();
+            final BigInteger[] operands = new BigInteger[nodeCount];
+            for (int id = 0; id < nodeCount; id++) operands[id] = compiledNodes.get(id).inputs;
+
+            final int[] order = new int[nodeCount];
+            final int slotCount = RPAScheduler.schedule(operands, rootId, order);
+            if (slotCount > MAX_RESULT_SLOTS) {
+                throw new IllegalArgumentException("Spline needs " + slotCount + " result slots, exceeding " + MAX_RESULT_SLOTS);
+            }
+
+            final Node[] nodesByTemporaryId = new Node[nodeCount];
+            long freeSlots = -1L >>> (Long.SIZE - slotCount);
+            for (int id = 0; id < order.length; id++) {
+                final int temporaryId = order[id];
+                final PendingNode<I> pending = compiledNodes.get(temporaryId);
+                // Evaluation reads the endpoints for each position before writing that position.
+                for (int knot = 0; knot < pending.endpointValues.length; knot++) {
+                    if (pending.values.get(knot) instanceof Spline.FixedFloatFunction<I>(float value)) {
+                        pending.endpointValues[knot] = value;
+                    } else {
+                        final int childId = pending.childIds[knot];
+                        final Node child = nodesByTemporaryId[childId];
+                        pending.endpointValues[knot] = encodeEndpoint(child.id, child.resultSlot);
+                        if (--remainingUses[childId] == 0) freeSlots |= 1L << child.resultSlot;
+                    }
+                }
+                final int resultSlot = Long.numberOfTrailingZeros(freeSlots);
+                freeSlots &= freeSlots - 1L;
+                final Node node = Node.create(id, resultSlot, pending.coordinate, pending.locations, pending.derivatives,
+                        pending.endpointValues, pending.childIds != null);
+                nodesByTemporaryId[temporaryId] = node;
+                executionOrder[id] = node;
+            }
+            return slotCount * Long.SIZE;
         }
     }
 
@@ -575,7 +575,8 @@ public final class BatchedSpline {
     /**
      * Execution context shared by both passes. Each node has one bit in the request mask and a 64-byte row
      * of bucket IDs. Only live numerical results occupy the reusable slots in values.
-     * Advancing a batch resets the flags. Classification writes buckets for marked multi-knot nodes.
+     * Execution starts each batch with only the root requested. Classification writes buckets for
+     * marked multi-knot nodes.
      * Evaluation writes a result for every valid position of each marked node.
      */
     private static final class Evaluation {
@@ -597,15 +598,6 @@ public final class BatchedSpline {
         private void begin(int base, int sampleCount) {
             this.base = base;
             this.sampleCount = sampleCount;
-            requested = 0L;
-        }
-
-        private void markRequested(int nodeId) {
-            requested |= 1L << nodeId;
-        }
-
-        private boolean isRequested(int nodeId) {
-            return (requested & (1L << nodeId)) != 0L;
         }
     }
 }
