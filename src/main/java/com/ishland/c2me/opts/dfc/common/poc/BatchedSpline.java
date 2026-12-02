@@ -24,7 +24,8 @@ import java.util.function.Consumer;
  * assigns node IDs in that order.
  * Preparation marks a child for the whole batch as
  * soon as any position selects it. A single-knot spline always selects its sole endpoint.
- * Other marked splines record an 8-bit bucket for every valid position.
+ * Other marked splines record an 8-bit bucket for every lane, including padding. Padding
+ * can request extra children. Evaluation and output copies cover only valid positions.
  * The last knot's index selects right extrapolation. A spline reserves bucket 255 for
  * left extrapolation when its coordinate's range can fall below the first knot. Evaluation runs
  * each marked spline once per batch and writes its results in a reusable 64-float slot.
@@ -179,6 +180,7 @@ public final class BatchedSpline {
                 evaluation.begin(base, sampleCount);
                 execute(evaluation, Math.ceilDiv(sampleCount, PREPARE_SPECIES.length()));
                 final float[] values = evaluation.values;
+                // Preparation rounds up to a vector group. Copy only the valid samples.
                 System.arraycopy(values, resultOffset, outputElements, base, sampleCount);
                 base += sampleCount;
             }
@@ -199,7 +201,12 @@ public final class BatchedSpline {
         // Reverse topological order collects every parent's requests before visiting a child.
         while (requested != 0L) {
             final int id = Long.SIZE - 1 - Long.numberOfLeadingZeros(requested);
-            executionOrder[id].prepare(evaluation, batchCount);
+            final Node node = executionOrder[id];
+            if (node.anyChildren) {
+                node.prepare(evaluation, batchCount);
+            } else {
+                node.prepareWithoutChildren(evaluation, batchCount);
+            }
             // Include new requests and keep only the nodes earlier in the schedule.
             requested = evaluation.requested & ((1L << id) - 1L);
         }
@@ -218,101 +225,19 @@ public final class BatchedSpline {
         }
     }
 
-    private static void prepare(Node node, Evaluation evaluation, int batchCount) {
-        final float[] locationArr = node.locations;
-        final float[] coordinateElements = evaluation.coordinates[node.coordinate];
-        final int[] gatherIndices = evaluation.gatherIndices;
-        final byte[] bucketIds = evaluation.bucketIds;
-        final int bucketOffset = node.id * Long.SIZE;
-        final int laneCount = PREPARE_INT_SPECIES.length();
-        final int loopTrip = Integer.SIZE - Integer.numberOfLeadingZeros(node.lastEndpoint);
-        final IntVector firstKnot = IntVector.zero(PREPARE_INT_SPECIES);
-        final IntVector lastKnot = IntVector.broadcast(PREPARE_INT_SPECIES, node.lastEndpoint);
-        final IntVector childMask = ByteVector.broadcast(ByteVector.SPECIES_64, (byte) -1)
-                .convertShape(VectorOperators.ZERO_EXTEND_B2I, PREPARE_INT_SPECIES, 0)
-                .reinterpretAsInts();
-        final LongVector all1 = LongVector.broadcast(LongVector.SPECIES_256, 1);
-        LongVector acc = LongVector.zero(LongVector.SPECIES_256);
-        for (int group = 0; group < batchCount; group++) {
-            final int groupBase = group * laneCount;
-            final FloatVector inputs = FloatVector.fromArray(PREPARE_SPECIES, coordinateElements,
-                    evaluation.base + groupBase);
-
-            IntVector left = firstKnot;
-            IntVector right = lastKnot;
-            for (int i = 0; i < loopTrip; i++) {
-                final IntVector middle = left.add(right).add(1).lanewise(VectorOperators.LSHR, 1);
-                middle.intoArray(gatherIndices, 0);
-                // Every midpoint is a valid knot index, including in padding lanes.
-                final FloatVector locations = FloatVector.fromArray(PREPARE_SPECIES, locationArr,
-                        0, gatherIndices, 0);
-                final VectorMask<Integer> goLeft = inputs.compare(VectorOperators.LT, locations).cast(PREPARE_INT_SPECIES);
-                right = right.blend(middle.sub(1), goLeft);
-                left = middle.blend(left, goLeft);
-            }
-            // InitAuther97: this doesn't affect the result correctness
-            final VectorMask<Integer> belowFirst = inputs
-                    .compare(VectorOperators.LT, locationArr[0])
-                    .cast(PREPARE_INT_SPECIES);
-            final IntVector index = left.blend(LEFT_EXTRAPOLATION, belowFirst);
-            final ByteVector bucketBytes = (ByteVector) index.convertShape(VectorOperators.I2B, ByteVector.SPECIES_64, 0);
-            // Each eight-byte group fits in its node's 64-byte row, including a short batch.
-            bucketBytes.intoArray(bucketIds, bucketOffset + groupBase);
-            if (!node.anyChildren) continue;
-            // InitAuther97: For NaN input, never trust them
-            final VectorMask<Integer> inputNaN = inputs
-                    .test(VectorOperators.IS_NAN)
-                    .cast(PREPARE_INT_SPECIES);
-
-            // Extrapolated ones are also untrusted on the second gather
-            final VectorMask<Integer> aboveLast = left
-                    .compare(VectorOperators.EQ, node.lastEndpoint);
-            final VectorMask<Integer> extMask = belowFirst.or(aboveLast);
-            // We need left side node index
-            // Using left automatically deals with endpoint selection
-            // right and left extrapolation all picks their respective bucket
-            // Borrow the array for a use below
-            for (int i = 0; i < 2; i++) {
-                if (i == 1) {
-                    // InitAuther97: prevent AIOOBE
-                    left = left.add(1).blend(0, extMask);
-                }
-                left.intoArray(gatherIndices, 0);
-                FloatVector values = FloatVector.fromArray(PREPARE_SPECIES, node.endpointValues, 0, gatherIndices, 0);
-                // InitAuther97: mask them out here
-                if (i == 1) {
-                    values = values.blend(0.0F, extMask.cast(FloatVector.SPECIES_256));
-                }
-                // InitAuther97: After you mask them out, they're not nodes anymore
-                final VectorMask<Integer> isNode = values.test(VectorOperators.IS_NAN)
-                        .cast(PREPARE_INT_SPECIES)
-                        .andNot(inputNaN);
-                IntVector children = values.reinterpretAsInts()
-                        .lanewise(VectorOperators.AND, childMask);
-                final IntVector mask = isNode.not().toVector().reinterpretAsInts();
-                for (int j = 0; j < 2; j++) {
-                    final LongVector idxLow = children
-                            .reinterpretShape(IntVector.SPECIES_128, j)
-                            .convertShape(VectorOperators.I2L, LongVector.SPECIES_256, 0)
-                            .reinterpretAsLongs();
-                    final VectorMask<Long> bitMask = mask
-                            .reinterpretShape(IntVector.SPECIES_128, j)
-                            .convertShape(VectorOperators.I2L, LongVector.SPECIES_256, 0)
-                            .reinterpretAsLongs()
-                            .test(VectorOperators.IS_NEGATIVE);
-                    LongVector bit = all1;
-                    // For all runs, remove bits contributed by non-nodes
-                    bit = bit.blend(0L, bitMask);
-                    bit = bit.lanewise(VectorOperators.LSHL, idxLow);
-                    acc = acc.lanewise(VectorOperators.OR, bit);
-                }
-            }
-        }
-        evaluation.requested |= acc.reduceLanes(VectorOperators.OR);
+    private static IntVector loadTable(float[] values, int offset) {
+        return FloatVector.fromArray(PREPARE_SPECIES, values, offset).reinterpretAsInts();
     }
 
-    private static int extrapolationEndpoint(Node node, int bucket) {
-        if (bucket == node.lastEndpoint) return bucket;
+    private static void storeBuckets(byte[] bucketIds, int offset, IntVector left, VectorMask<Integer> belowFirst) {
+        final IntVector index = left.blend(LEFT_EXTRAPOLATION, belowFirst);
+        final ByteVector bucketBytes = (ByteVector) index.convertShape(VectorOperators.I2B, ByteVector.SPECIES_64, 0);
+        // Each eight-byte group fits in its node's 64-byte row, including a short batch.
+        bucketBytes.intoArray(bucketIds, offset);
+    }
+
+    private static int extrapolationEndpoint(int bucket, int lastEndpoint) {
+        if (bucket == lastEndpoint) return bucket;
         return bucket == LEFT_EXTRAPOLATION ? 0 : -1;
     }
 
@@ -333,11 +258,12 @@ public final class BatchedSpline {
         final float[] values = evaluation.values;
         final int bucketOffset = node.id * Long.SIZE;
         final int resultOffset = slotOffset(node.resultSlot);
+        final int lastEndpoint = node.derivatives.length - 1;
         for (int position = 0; position < count; position++) {
             final int bucket = Byte.toUnsignedInt(evaluation.bucketIds[bucketOffset + position]);
             final int inputIndex = evaluation.base + position;
             final float input = coordinateElements[inputIndex];
-            final int endpoint = extrapolationEndpoint(node, bucket);
+            final int endpoint = extrapolationEndpoint(bucket, lastEndpoint);
             float result;
             if (endpoint >= 0) {
                 final float value = loadEndpoint(node.endpointValues[endpoint], values, position);
@@ -369,16 +295,16 @@ public final class BatchedSpline {
 
     /**
      * Compiled spline description shared by all evaluations. The location, derivative,
-     * and value tables share endpoint indices. The value table holds constants and quiet NaNs
-     * encoding child references. The node ID indexes execution order and classification scratch.
+     * and value tables share endpoint indices. Small splines pad their location and value tables
+     * to full vectors. The derivative table retains the knot count. Values are constants or quiet
+     * NaNs encoding child references. The node ID indexes execution order and classification scratch.
      */
     private abstract static sealed class Node permits Node1, Node8, Node16, NodeMulti {
-        private final int id;
-        private final int coordinate;
-        private final float[] locations;
-        private final float[] derivatives;
-        private final float[] endpointValues;
-        private final int lastEndpoint;
+        final int id;
+        final int coordinate;
+        final float[] locations;
+        final float[] derivatives;
+        final float[] endpointValues;
         private final boolean anyChildren;
         private final int resultSlot;
 
@@ -390,27 +316,27 @@ public final class BatchedSpline {
             this.locations = locations;
             this.derivatives = derivatives;
             this.endpointValues = endpointValues;
-            this.lastEndpoint = locations.length - 1;
             this.anyChildren = anyChildren;
         }
 
         private static Node create(int id, int resultSlot, int coordinate, float[] locations, float[] derivatives,
                                    float[] endpointValues, boolean anyChildren) {
-            if (locations.length == 1) {
+            final int count = derivatives.length;
+            if (count == 1) {
                 return new Node1(id, resultSlot, coordinate, locations, derivatives, endpointValues, anyChildren);
             }
-            if (locations.length <= 8) {
+            if (count <= 8) {
                 return new Node8(id, resultSlot, coordinate, locations, derivatives, endpointValues, anyChildren);
             }
-            if (locations.length <= 16) {
+            if (count <= 16) {
                 return new Node16(id, resultSlot, coordinate, locations, derivatives, endpointValues, anyChildren);
             }
             return new NodeMulti(id, resultSlot, coordinate, locations, derivatives, endpointValues, anyChildren);
         }
 
-        void prepare(Evaluation evaluation, int batchCount) {
-            BatchedSpline.prepare(this, evaluation, batchCount);
-        }
+        abstract void prepare(Evaluation evaluation, int batchCount);
+
+        abstract void prepareWithoutChildren(Evaluation evaluation, int batchCount);
     }
 
     /** A single knot selects the same endpoint on both sides of its location. */
@@ -428,12 +354,92 @@ public final class BatchedSpline {
         void prepare(Evaluation evaluation, int batchCount) {
             evaluation.requested |= childRequest;
         }
+
+        @Override
+        void prepareWithoutChildren(Evaluation evaluation, int batchCount) {
+            // A single constant endpoint needs no preparation.
+        }
     }
 
     private static final class Node8 extends Node {
         private Node8(int id, int resultSlot, int coordinate, float[] locations, float[] derivatives,
                       float[] endpointValues, boolean anyChildren) {
             super(id, resultSlot, coordinate, locations, derivatives, endpointValues, anyChildren);
+        }
+
+        @Override
+        void prepare(Evaluation evaluation, int batchCount) {
+            final IntVector locationTable = loadTable(locations, 0);
+            final IntVector endpointTable = loadTable(endpointValues, 0);
+            final float firstLocation = Float.intBitsToFloat(locationTable.lane(0));
+            final float[] coordinates = evaluation.coordinates[coordinate];
+            final int bucketOffset = id * Long.SIZE;
+            final int laneCount = PREPARE_INT_SPECIES.length();
+            final int lastEndpoint = derivatives.length - 1;
+            final int loopTrip = Integer.SIZE - Integer.numberOfLeadingZeros(lastEndpoint);
+            final IntVector lastKnot = IntVector.broadcast(PREPARE_INT_SPECIES, lastEndpoint);
+            LongVector acc = LongVector.zero(LongVector.SPECIES_256);
+            for (int group = 0; group < batchCount; group++) {
+                final int groupBase = group * laneCount;
+                final FloatVector inputs = FloatVector.fromArray(PREPARE_SPECIES, coordinates,
+                        evaluation.base + groupBase);
+                final IntVector left = findLeftKnot(inputs, locationTable, lastKnot, loopTrip);
+                final VectorMask<Integer> belowFirst = inputs.compare(VectorOperators.LT, firstLocation)
+                        .cast(PREPARE_INT_SPECIES);
+                storeBuckets(evaluation.bucketIds, bucketOffset + groupBase, left, belowFirst);
+
+                // Selection wraps within the table. Extrapolated lanes contribute only their left endpoint.
+                final VectorMask<Integer> extrapolate = belowFirst.or(left.compare(VectorOperators.EQ, lastEndpoint));
+                // Keep accumulation in the loop so its vectors can stay unboxed through both endpoints.
+                for (int side = 0; side < 2; side++) {
+                    final IntVector selected = left.add(side).selectFrom(endpointTable);
+                    final FloatVector values = (side == 0 ? selected : selected.blend(0, extrapolate))
+                            .reinterpretAsFloats();
+                    final VectorMask<Integer> isNode = values.test(VectorOperators.IS_NAN).cast(PREPARE_INT_SPECIES);
+                    // Each long lane holds two samples, with the child ID in the low six bits of each int.
+                    final LongVector endpointBits = values.reinterpretAsLongs();
+                    final LongVector nodeLanes = isNode.toVector().reinterpretAsLongs();
+                    acc = acc.or(nodeLanes.and(1L).lanewise(VectorOperators.LSHL, endpointBits));
+                    acc = acc.or(nodeLanes.lanewise(VectorOperators.LSHR, Long.SIZE - 1)
+                            .lanewise(VectorOperators.LSHL, endpointBits.lanewise(VectorOperators.LSHR, Integer.SIZE)));
+                }
+            }
+            evaluation.requested |= acc.reduceLanes(VectorOperators.OR);
+        }
+
+        @Override
+        void prepareWithoutChildren(Evaluation evaluation, int batchCount) {
+            final IntVector locationTable = loadTable(locations, 0);
+            final float firstLocation = Float.intBitsToFloat(locationTable.lane(0));
+            final float[] coordinates = evaluation.coordinates[coordinate];
+            final int bucketOffset = id * Long.SIZE;
+            final int laneCount = PREPARE_INT_SPECIES.length();
+            final int lastEndpoint = derivatives.length - 1;
+            final int loopTrip = Integer.SIZE - Integer.numberOfLeadingZeros(lastEndpoint);
+            final IntVector lastKnot = IntVector.broadcast(PREPARE_INT_SPECIES, lastEndpoint);
+            for (int group = 0; group < batchCount; group++) {
+                final int groupBase = group * laneCount;
+                final FloatVector inputs = FloatVector.fromArray(PREPARE_SPECIES, coordinates,
+                        evaluation.base + groupBase);
+                final IntVector left = findLeftKnot(inputs, locationTable, lastKnot, loopTrip);
+                final VectorMask<Integer> belowFirst = inputs.compare(VectorOperators.LT, firstLocation)
+                        .cast(PREPARE_INT_SPECIES);
+                storeBuckets(evaluation.bucketIds, bucketOffset + groupBase, left, belowFirst);
+            }
+        }
+
+        private static IntVector findLeftKnot(FloatVector inputs, IntVector locationTable,
+                                              IntVector lastKnot, int loopTrip) {
+            IntVector left = IntVector.zero(PREPARE_INT_SPECIES);
+            IntVector right = lastKnot;
+            for (int i = 0; i < loopTrip; i++) {
+                final IntVector middle = left.add(right).add(1).lanewise(VectorOperators.LSHR, 1);
+                final FloatVector pivot = middle.selectFrom(locationTable).reinterpretAsFloats();
+                final VectorMask<Integer> goLeft = inputs.compare(VectorOperators.LT, pivot).cast(PREPARE_INT_SPECIES);
+                right = right.blend(middle.sub(1), goLeft);
+                left = middle.blend(left, goLeft);
+            }
+            return left;
         }
     }
 
@@ -442,12 +448,167 @@ public final class BatchedSpline {
                        float[] endpointValues, boolean anyChildren) {
             super(id, resultSlot, coordinate, locations, derivatives, endpointValues, anyChildren);
         }
+
+        @Override
+        void prepare(Evaluation evaluation, int batchCount) {
+            final int laneCount = PREPARE_INT_SPECIES.length();
+            final IntVector locationsLow = loadTable(locations, 0);
+            final IntVector locationsHigh = loadTable(locations, laneCount);
+            final IntVector endpointsLow = loadTable(endpointValues, 0);
+            final IntVector endpointsHigh = loadTable(endpointValues, laneCount);
+            final float firstLocation = Float.intBitsToFloat(locationsLow.lane(0));
+            final float[] coordinates = evaluation.coordinates[coordinate];
+            final int bucketOffset = id * Long.SIZE;
+            final int lastEndpoint = derivatives.length - 1;
+            final int loopTrip = Integer.SIZE - Integer.numberOfLeadingZeros(lastEndpoint);
+            final IntVector lastKnot = IntVector.broadcast(PREPARE_INT_SPECIES, lastEndpoint);
+            LongVector acc = LongVector.zero(LongVector.SPECIES_256);
+            for (int group = 0; group < batchCount; group++) {
+                final int groupBase = group * laneCount;
+                final FloatVector inputs = FloatVector.fromArray(PREPARE_SPECIES, coordinates,
+                        evaluation.base + groupBase);
+                final IntVector left = findLeftKnot(inputs, locationsLow, locationsHigh, lastKnot, loopTrip);
+                final VectorMask<Integer> belowFirst = inputs.compare(VectorOperators.LT, firstLocation)
+                        .cast(PREPARE_INT_SPECIES);
+                storeBuckets(evaluation.bucketIds, bucketOffset + groupBase, left, belowFirst);
+
+                final VectorMask<Integer> extrapolate = belowFirst.or(left.compare(VectorOperators.EQ, lastEndpoint));
+                for (int side = 0; side < 2; side++) {
+                    final IntVector selected = select(left.add(side), endpointsLow, endpointsHigh);
+                    final FloatVector values = (side == 0 ? selected : selected.blend(0, extrapolate))
+                            .reinterpretAsFloats();
+                    final VectorMask<Integer> isNode = values.test(VectorOperators.IS_NAN).cast(PREPARE_INT_SPECIES);
+                    final LongVector endpointBits = values.reinterpretAsLongs();
+                    final LongVector nodeLanes = isNode.toVector().reinterpretAsLongs();
+                    acc = acc.or(nodeLanes.and(1L).lanewise(VectorOperators.LSHL, endpointBits));
+                    acc = acc.or(nodeLanes.lanewise(VectorOperators.LSHR, Long.SIZE - 1)
+                            .lanewise(VectorOperators.LSHL, endpointBits.lanewise(VectorOperators.LSHR, Integer.SIZE)));
+                }
+            }
+            evaluation.requested |= acc.reduceLanes(VectorOperators.OR);
+        }
+
+        @Override
+        void prepareWithoutChildren(Evaluation evaluation, int batchCount) {
+            final int laneCount = PREPARE_INT_SPECIES.length();
+            final IntVector locationsLow = loadTable(locations, 0);
+            final IntVector locationsHigh = loadTable(locations, laneCount);
+            final float firstLocation = Float.intBitsToFloat(locationsLow.lane(0));
+            final float[] coordinates = evaluation.coordinates[coordinate];
+            final int bucketOffset = id * Long.SIZE;
+            final int lastEndpoint = derivatives.length - 1;
+            final int loopTrip = Integer.SIZE - Integer.numberOfLeadingZeros(lastEndpoint);
+            final IntVector lastKnot = IntVector.broadcast(PREPARE_INT_SPECIES, lastEndpoint);
+            for (int group = 0; group < batchCount; group++) {
+                final int groupBase = group * laneCount;
+                final FloatVector inputs = FloatVector.fromArray(PREPARE_SPECIES, coordinates,
+                        evaluation.base + groupBase);
+                final IntVector left = findLeftKnot(inputs, locationsLow, locationsHigh, lastKnot, loopTrip);
+                final VectorMask<Integer> belowFirst = inputs.compare(VectorOperators.LT, firstLocation)
+                        .cast(PREPARE_INT_SPECIES);
+                storeBuckets(evaluation.bucketIds, bucketOffset + groupBase, left, belowFirst);
+            }
+        }
+
+        private static IntVector findLeftKnot(FloatVector inputs, IntVector locationsLow, IntVector locationsHigh,
+                                              IntVector lastKnot, int loopTrip) {
+            IntVector left = IntVector.zero(PREPARE_INT_SPECIES);
+            IntVector right = lastKnot;
+            for (int i = 0; i < loopTrip; i++) {
+                final IntVector middle = left.add(right).add(1).lanewise(VectorOperators.LSHR, 1);
+                final FloatVector pivot = select(middle, locationsLow, locationsHigh).reinterpretAsFloats();
+                final VectorMask<Integer> goLeft = inputs.compare(VectorOperators.LT, pivot).cast(PREPARE_INT_SPECIES);
+                right = right.blend(middle.sub(1), goLeft);
+                left = middle.blend(left, goLeft);
+            }
+            return left;
+        }
+
+        private static IntVector select(IntVector indices, IntVector low, IntVector high) {
+            // Each permute wraps its index to eight lanes. Bit 3 selects the upper table.
+            final VectorMask<Integer> upper = indices.compare(VectorOperators.GE, PREPARE_INT_SPECIES.length());
+            return indices.selectFrom(low).blend(indices.selectFrom(high), upper);
+        }
     }
 
     private static final class NodeMulti extends Node {
         private NodeMulti(int id, int resultSlot, int coordinate, float[] locations, float[] derivatives,
                           float[] endpointValues, boolean anyChildren) {
             super(id, resultSlot, coordinate, locations, derivatives, endpointValues, anyChildren);
+        }
+
+        @Override
+        void prepare(Evaluation evaluation, int batchCount) {
+            final float[] coordinates = evaluation.coordinates[coordinate];
+            final int[] gatherIndices = evaluation.gatherIndices;
+            final int bucketOffset = id * Long.SIZE;
+            final int laneCount = PREPARE_INT_SPECIES.length();
+            final int lastEndpoint = endpointValues.length - 1;
+            final int loopTrip = Integer.SIZE - Integer.numberOfLeadingZeros(lastEndpoint);
+            final IntVector lastKnot = IntVector.broadcast(PREPARE_INT_SPECIES, lastEndpoint);
+            LongVector acc = LongVector.zero(LongVector.SPECIES_256);
+            for (int group = 0; group < batchCount; group++) {
+                final int groupBase = group * laneCount;
+                final FloatVector inputs = FloatVector.fromArray(PREPARE_SPECIES, coordinates,
+                        evaluation.base + groupBase);
+                final IntVector left = findLeftKnot(inputs, locations, gatherIndices, lastKnot, loopTrip);
+                final VectorMask<Integer> belowFirst = inputs.compare(VectorOperators.LT, locations[0])
+                        .cast(PREPARE_INT_SPECIES);
+                storeBuckets(evaluation.bucketIds, bucketOffset + groupBase, left, belowFirst);
+
+                final VectorMask<Integer> extrapolate = belowFirst.or(left.compare(VectorOperators.EQ, lastEndpoint));
+                for (int side = 0; side < 2; side++) {
+                    // Extrapolated lanes gather from knot zero and contribute no right endpoint.
+                    final IntVector indices = side == 0 ? left : left.add(1).blend(0, extrapolate);
+                    indices.intoArray(gatherIndices, 0);
+                    final FloatVector selected = FloatVector.fromArray(PREPARE_SPECIES, endpointValues,
+                            0, gatherIndices, 0);
+                    final FloatVector values = side == 0 ? selected : selected.blend(0.0F, extrapolate.cast(PREPARE_SPECIES));
+                    final VectorMask<Integer> isNode = values.test(VectorOperators.IS_NAN).cast(PREPARE_INT_SPECIES);
+                    final LongVector endpointBits = values.reinterpretAsLongs();
+                    final LongVector nodeLanes = isNode.toVector().reinterpretAsLongs();
+                    acc = acc.or(nodeLanes.and(1L).lanewise(VectorOperators.LSHL, endpointBits));
+                    acc = acc.or(nodeLanes.lanewise(VectorOperators.LSHR, Long.SIZE - 1)
+                            .lanewise(VectorOperators.LSHL, endpointBits.lanewise(VectorOperators.LSHR, Integer.SIZE)));
+                }
+            }
+            evaluation.requested |= acc.reduceLanes(VectorOperators.OR);
+        }
+
+        @Override
+        void prepareWithoutChildren(Evaluation evaluation, int batchCount) {
+            final float[] coordinates = evaluation.coordinates[coordinate];
+            final int[] gatherIndices = evaluation.gatherIndices;
+            final int bucketOffset = id * Long.SIZE;
+            final int laneCount = PREPARE_INT_SPECIES.length();
+            final int lastEndpoint = locations.length - 1;
+            final int loopTrip = Integer.SIZE - Integer.numberOfLeadingZeros(lastEndpoint);
+            final IntVector lastKnot = IntVector.broadcast(PREPARE_INT_SPECIES, lastEndpoint);
+            for (int group = 0; group < batchCount; group++) {
+                final int groupBase = group * laneCount;
+                final FloatVector inputs = FloatVector.fromArray(PREPARE_SPECIES, coordinates,
+                        evaluation.base + groupBase);
+                final IntVector left = findLeftKnot(inputs, locations, gatherIndices, lastKnot, loopTrip);
+                final VectorMask<Integer> belowFirst = inputs.compare(VectorOperators.LT, locations[0])
+                        .cast(PREPARE_INT_SPECIES);
+                storeBuckets(evaluation.bucketIds, bucketOffset + groupBase, left, belowFirst);
+            }
+        }
+
+        private static IntVector findLeftKnot(FloatVector inputs, float[] locations, int[] gatherIndices,
+                                              IntVector lastKnot, int loopTrip) {
+            IntVector left = IntVector.zero(PREPARE_INT_SPECIES);
+            IntVector right = lastKnot;
+            for (int i = 0; i < loopTrip; i++) {
+                final IntVector middle = left.add(right).add(1).lanewise(VectorOperators.LSHR, 1);
+                middle.intoArray(gatherIndices, 0);
+                // Every midpoint is a valid knot index, including in padding lanes.
+                final FloatVector pivot = FloatVector.fromArray(PREPARE_SPECIES, locations, 0, gatherIndices, 0);
+                final VectorMask<Integer> goLeft = inputs.compare(VectorOperators.LT, pivot).cast(PREPARE_INT_SPECIES);
+                right = right.blend(middle.sub(1), goLeft);
+                left = middle.blend(left, goLeft);
+            }
+            return left;
         }
     }
 
@@ -505,8 +666,9 @@ public final class BatchedSpline {
                     if (inputs.bitCount() > MAX_RESULT_SLOTS) {
                         throw new IllegalArgumentException("Spline node needs more than " + MAX_RESULT_SLOTS + " child result slots");
                     }
-                    yield new PendingNode<>(coordinateIndex, locations.clone(), derivatives.clone(), values,
-                            childIds, inputs, new float[count]);
+                    final int tableLength = count > 1 && count <= 16 ? paddedCoordinateLength(count) : count;
+                    yield new PendingNode<>(coordinateIndex, Arrays.copyOf(locations, tableLength), derivatives.clone(),
+                            values, childIds, inputs, new float[tableLength]);
                 }
             };
             final int id = compiledNodes.size();
@@ -536,7 +698,7 @@ public final class BatchedSpline {
                 final int temporaryId = order[id];
                 final PendingNode<I> pending = compiledNodes.get(temporaryId);
                 // Evaluation reads the endpoints for each position before writing that position.
-                for (int knot = 0; knot < pending.endpointValues.length; knot++) {
+                for (int knot = 0; knot < pending.values.size(); knot++) {
                     if (pending.values.get(knot) instanceof Spline.FixedFloatFunction<I>(float value)) {
                         pending.endpointValues[knot] = value;
                     } else {
