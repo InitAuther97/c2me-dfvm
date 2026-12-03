@@ -19,6 +19,7 @@ import java.util.HashMap;
 import java.util.List;
 import java.util.Map;
 import java.util.SplittableRandom;
+import java.util.function.Consumer;
 
 /** In-process spline comparison; each invocation fills one complete prefilled region. */
 public final class BatchedSplineBenchmark {
@@ -169,10 +170,10 @@ public final class BatchedSplineBenchmark {
                             new Coordinate(function.getRange(), densityInputs.sample(function, region))));
             evaluator = Spline.toFunction(spline);
             final ArrayList<float[]> compiledInputs = new ArrayList<>();
-            final BatchedSpline batched = new BatchedSpline(spline, coordinate -> compiledInputs.add(coordinate.values));
-            final float[][] inputArrays = compiledInputs.toArray(float[][]::new);
-            batchedFill = specialize ? batched.prepareSpecializedFill(output, inputArrays)
-                    : batched.prepareFill(output, inputArrays);
+            final Consumer<Coordinate> collectInput = coordinate -> compiledInputs.add(coordinate.values);
+            final BatchedSpline batched = specialize ? BatchedSpline.specialized(spline, collectInput)
+                    : new BatchedSpline(spline, collectInput);
+            batchedFill = batched.prepareFill(output, compiledInputs.toArray(float[][]::new));
 
         }
 

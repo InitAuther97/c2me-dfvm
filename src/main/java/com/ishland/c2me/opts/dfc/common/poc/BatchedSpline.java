@@ -40,15 +40,14 @@ public final class BatchedSpline {
     private static final int MAX_NODES = Long.SIZE;
     private static final int MAX_RESULT_SLOTS = 1 << 6;
     private static final int QUIET_NAN_BITS = 0x7fc00000;
-    private static final int LANES = 8;
+    static final int LANES = 8;
     private static final int VECTOR_ALIGNMENT = LANES * Float.BYTES;
 
     /** Number of vector groups in the default batch. */
     public static final int DEFAULT_BATCH_SIZE = Long.SIZE / LANES;
 
-    private final NativeProgram program;
+    private final Program program;
     private final int coordinateCount;
-    private final int batchCapacity;
 
     /** Reports each coordinate in the order used by the prefilled input arrays. */
     public <I extends ToFloatFunction<?>> BatchedSpline(Spline<I> spline, Consumer<? super I> coordinateConsumer) {
@@ -60,6 +59,22 @@ public final class BatchedSpline {
      */
     public <I extends ToFloatFunction<?>> BatchedSpline(
             Spline<I> spline, Consumer<? super I> coordinateConsumer, int batchCount) {
+        this(spline, coordinateConsumer, batchCount, false);
+    }
+
+    /** Compiles a Clang kernel for the scheduled graph using the default batch size. */
+    public static <I extends ToFloatFunction<?>> BatchedSpline specialized(
+            Spline<I> spline, Consumer<? super I> coordinateConsumer) {
+        return specialized(spline, coordinateConsumer, DEFAULT_BATCH_SIZE);
+    }
+
+    public static <I extends ToFloatFunction<?>> BatchedSpline specialized(
+            Spline<I> spline, Consumer<? super I> coordinateConsumer, int batchCount) {
+        return new BatchedSpline(spline, coordinateConsumer, batchCount, true);
+    }
+
+    private <I extends ToFloatFunction<?>> BatchedSpline(
+            Spline<I> spline, Consumer<? super I> coordinateConsumer, int batchCount, boolean specialize) {
         if (batchCount <= 0 || batchCount > DEFAULT_BATCH_SIZE) {
             throw new IllegalArgumentException("Vector group count must be between 1 and " + DEFAULT_BATCH_SIZE);
         }
@@ -67,9 +82,12 @@ public final class BatchedSpline {
         final int rootId = builder.compile(Objects.requireNonNull(spline));
         final Node[] executionOrder = new Node[builder.compiledNodes.size()];
         final int slotCount = builder.schedule(rootId, executionOrder);
-        this.program = NativeProgram.create(executionOrder, slotCount);
+        final int batchCapacity = batchCount * LANES;
+        this.program = specialize
+                ? new SpecializedProgram(BatchedSplineSpecializer.compile(
+                        executionOrder, slotCount, batchCapacity, Native.LINKER))
+                : NativeProgram.create(executionOrder, slotCount, batchCapacity);
         this.coordinateCount = builder.coordinateIndices.size();
-        this.batchCapacity = batchCount * LANES;
     }
 
     private static float encodeEndpoint(int id, int slot) {
@@ -98,7 +116,7 @@ public final class BatchedSpline {
         final MemorySegment outputElements = outputSegment(output, count);
         workspace.ensureCapacity(count);
         copyCoordinates(count, coordinateInputs, workspace.coordinates);
-        fill(count, outputElements, workspace, null);
+        fill(count, outputElements, workspace);
     }
 
     /**
@@ -106,31 +124,21 @@ public final class BatchedSpline {
      * The returned operation borrows the output array and writes it on each invocation.
      */
     public Runnable prepareFill(SampleBuffer output, float[][] coordinateInputs) {
-        return prepareFill(output, coordinateInputs, false);
-    }
-
-    /** Compiles a Clang kernel for this spline before returning the prepared operation. */
-    public Runnable prepareSpecializedFill(SampleBuffer output, float[][] coordinateInputs) {
-        return prepareFill(output, coordinateInputs, true);
-    }
-
-    private Runnable prepareFill(SampleBuffer output, float[][] coordinateInputs, boolean specialize) {
         final int count = output.count();
         final MemorySegment outputElements = outputSegment(output, count);
         final Workspace workspace = createWorkspace();
         workspace.ensureCapacity(count);
         copyCoordinates(count, coordinateInputs, workspace.coordinates);
-        final MethodHandle kernel = specialize && count != 0 ? program.specialize(batchCapacity) : null;
-        return () -> fill(count, outputElements, workspace, kernel);
+        return () -> fill(count, outputElements, workspace);
     }
 
     public static int paddedCoordinateLength(int count) {
         return Math.multiplyExact(Math.ceilDiv(count, LANES), LANES);
     }
 
-    private void fill(int count, MemorySegment output, Workspace workspace, MethodHandle kernel) {
+    private void fill(int count, MemorySegment output, Workspace workspace) {
         if (count == 0) return;
-        program.fill(batchCapacity, workspace.coordinates, count, workspace.output, kernel);
+        program.fill(workspace.coordinates, count, workspace.output);
         MemorySegment.copy(workspace.output, 0, output, 0, (long) count * Float.BYTES);
     }
 
@@ -159,12 +167,27 @@ public final class BatchedSpline {
         }
     }
 
-    private record Node(int id, int resultSlot, int coordinate, float[] locations, float[] derivatives,
-                        float[] endpointValues, boolean hasChildren) {}
+    record Node(int id, int resultSlot, int coordinate, float[] locations, float[] derivatives,
+                float[] endpointValues, boolean hasChildren) {}
+
+    private interface Program {
+        void fill(MemorySegment coordinates, int count, MemorySegment output);
+    }
+
+    private record SpecializedProgram(MethodHandle kernel) implements Program {
+        @Override
+        public void fill(MemorySegment coordinates, int count, MemorySegment output) {
+            try {
+                kernel.invokeExact(coordinates, count, output);
+            } catch (Throwable cause) {
+                throw new AssertionError("Native spline fill failed", cause);
+            }
+        }
+    }
 
     /** Native descriptors and knot tables are shared by every fill of one compiled spline. */
     private record NativeProgram(MemorySegment nodes, MemorySegment tables, int nodeCount,
-                                 int bucketCount, int slotCount, long prepareMask) {
+                                 int bucketCount, int slotCount, int batchCapacity, long prepareMask) implements Program {
         // Six uint32_t fields in struct spline_node in batched_spline.c.
         private static final int COORDINATE = 0;
         private static final int KNOT_COUNT = 1;
@@ -174,7 +197,7 @@ public final class BatchedSpline {
         private static final int BUCKET_ROW = 5;
         private static final int NODE_FIELDS = 6;
 
-        private static NativeProgram create(Node[] executionOrder, int slotCount) {
+        private static NativeProgram create(Node[] executionOrder, int slotCount, int batchCapacity) {
             final Arena arena = Arena.ofAuto();
             final MemorySegment nodes = arena.allocate(ValueLayout.JAVA_INT, (long) executionOrder.length * NODE_FIELDS);
             int tableElements = 0;
@@ -209,151 +232,15 @@ public final class BatchedSpline {
                 tableOffset += 3 * stride;
             }
             return new NativeProgram(nodes.asReadOnly(), tables.asReadOnly(), executionOrder.length,
-                    bucketCount, slotCount, prepareMask);
+                    bucketCount, slotCount, batchCapacity, prepareMask);
         }
 
-        private MethodHandle specialize(int batchCapacity) {
-            final StringBuilder source = new StringBuilder("""
-                    #include "batched_spline_kernel.h"
-
-                    _Alignas(32) static const float tables[] = {
-                    """);
-            for (int i = 0; i < tables.byteSize() / Float.BYTES; i++) {
-                if (i % LANES == 0) source.append("    ");
-                source.append(cFloat(tables.getAtIndex(ValueLayout.JAVA_FLOAT, i))).append(',');
-                source.append(i % LANES == LANES - 1 ? '\n' : ' ');
-            }
-            source.append("};\n\n");
-
-            final String mask = cBits(prepareMask);
-            source.append(cFormat("""
-                    __attribute__((visibility("default")))
-                    void c2me_batched_spline_specialized(const float *coordinates, uint32_t sample_count, float *output) {
-                        const size_t coordinate_stride = padded_count(sample_count);
-                    %s
-                        _Alignas(32) float results[%d * RESULT_STRIDE];
-                        for (size_t base = 0; base < sample_count; base += %d) {
-                            const size_t remaining = sample_count - base;
-                            const size_t lanes = padded_count(remaining < %d ? remaining : %d);
-                            uint64_t requested = %s;
-                            uint64_t pending = requested & %s;
-                            while (pending) {
-                                const unsigned id = 63u - (unsigned)__builtin_clzll(pending);
-                                switch (id) {
-                    """, bucketCount == 0 ? "" : cFormat("    uint8_t buckets[%d];", bucketCount * batchCapacity),
-                    slotCount, batchCapacity,
-                    batchCapacity, batchCapacity, cBits(1L << (nodeCount - 1)), mask));
-            appendPrepareCases(source, batchCapacity);
-            source.append(cFormat("""
-                                    default: __builtin_unreachable();
-                                    }
-                                    pending = requested & %s & ((UINT64_C(1) << id) - 1);
-                                }
-                                while (requested) {
-                                    const unsigned id = (unsigned)__builtin_ctzll(requested);
-                                    requested &= requested - 1;
-                                    switch (id) {
-                    """, mask));
-            appendEvaluateCases(source, batchCapacity);
-            source.append("""
-                                    default: __builtin_unreachable();
-                                    }
-                                }
-                            }
-                        }
-                    """);
-            return BatchedSplineSpecializer.compile(source.toString(), Native.LINKER);
-        }
-
-        private void appendPrepareCases(StringBuilder source, int batchCapacity) {
-            for (int id = 0; id < nodeCount; id++) {
-                if ((prepareMask & (1L << id)) == 0) continue;
-                final int knots = nodeField(id, KNOT_COUNT);
-                final int location = nodeField(id, TABLE_OFFSET);
-                final int endpoint = location + 2 * paddedCoordinateLength(knots);
-                final String request;
-                if (knots == 1) {
-                    final int child = Float.floatToRawIntBits(tables.getAtIndex(ValueLayout.JAVA_FLOAT, endpoint))
-                            & (MAX_NODES - 1);
-                    request = cBits(1L << child);
-                } else {
-                    request = cFormat("prepare_knots(%d, tables + %d, tables + %d, %s, buckets + %d, lanes, %d, %d)",
-                            knots, location, endpoint, inputAt(id), nodeField(id, BUCKET_ROW) * batchCapacity,
-                            tableVectors(knots), searchSteps(knots));
-                }
-                source.append(cFormat("                case %d: requested |= %s; break;\n", id, request));
-            }
-        }
-
-        private void appendEvaluateCases(StringBuilder source, int batchCapacity) {
-            for (int id = 0; id < nodeCount; id++) {
-                final int knots = nodeField(id, KNOT_COUNT);
-                final int location = nodeField(id, TABLE_OFFSET);
-                final int stride = paddedCoordinateLength(knots);
-                final boolean hasChildren = (prepareMask & (1L << id)) != 0;
-                final String output = id == nodeCount - 1 ? "output + base"
-                        : cFormat("results + %d * RESULT_STRIDE", nodeField(id, RESULT_SLOT));
-                final String evaluate;
-                if (knots == 1) {
-                    evaluate = cFormat("evaluate_one_knot(%s, tables[%d], tables[%d], tables[%d], %s, results, %s, lanes)",
-                            hasChildren, location, location + stride, location + 2 * stride, inputAt(id), output);
-                } else {
-                    final String row = hasChildren ? cFormat("buckets + %d", nodeField(id, BUCKET_ROW) * batchCapacity) : "NULL";
-                    evaluate = cFormat("evaluate_knots(%d, tables + %d, tables + %d, tables + %d, %s, %s, results, %s, lanes, %s, %d, %d)",
-                            knots, location, location + stride, location + 2 * stride, inputAt(id), row, output,
-                            hasChildren, hasChildren ? 0 : tableVectors(knots), hasChildren ? 0 : searchSteps(knots));
-                }
-                source.append(cFormat("                case %d: %s; break;\n", id, evaluate));
-            }
-        }
-
-        private int nodeField(int id, int field) {
-            return nodes.getAtIndex(ValueLayout.JAVA_INT, (long) id * NODE_FIELDS + field);
-        }
-
-        private String inputAt(int id) {
-            return cFormat("coordinates + %d * coordinate_stride + base", nodeField(id, COORDINATE));
-        }
-
-        private static int tableVectors(int knots) {
-            if (knots <= LANES) return 1;
-            if (knots <= 2 * LANES) return 2;
-            return 0;
-        }
-
-        private static int searchSteps(int knots) {
-            return Integer.SIZE - Integer.numberOfLeadingZeros(knots - 1);
-        }
-
-        private static String cBits(long value) {
-            return "UINT64_C(0x" + Long.toHexString(value) + ")";
-        }
-
-        private static String cFloat(float value) {
-            if (Float.isNaN(value)) {
-                // Clang supplies the quiet bit and takes the remaining bits from this payload.
-                final int payload = Float.floatToRawIntBits(value) & 0x003f_ffff;
-                return "__builtin_nanf(\"0x" + Integer.toHexString(payload) + "\")";
-            }
-            if (value == Float.POSITIVE_INFINITY) return "INFINITY";
-            if (value == Float.NEGATIVE_INFINITY) return "-INFINITY";
-            return Float.toHexString(value) + "f";
-        }
-
-        private static String cFormat(String format, Object... args) {
-            return String.format(Locale.ROOT, format, args);
-        }
-
-        private void fill(int batchCapacity, MemorySegment coordinates, int count, MemorySegment output,
-                          MethodHandle kernel) {
-            final MethodHandle generic = kernel == null ? Native.FILL : null;
+        @Override
+        public void fill(MemorySegment coordinates, int count, MemorySegment output) {
+            final MethodHandle fill = Native.Generic.FILL;
             try {
-                if (kernel == null) {
-                    generic.invokeExact(nodes, tables, nodeCount, bucketCount, slotCount, batchCapacity, prepareMask,
-                            coordinates, count, output);
-                } else {
-                    kernel.invokeExact(coordinates, count, output);
-                }
+                fill.invokeExact(nodes, tables, nodeCount, bucketCount, slotCount, batchCapacity, prepareMask,
+                        coordinates, count, output);
             } catch (Throwable cause) {
                 throw new AssertionError("Native spline fill failed", cause);
             }
@@ -361,20 +248,20 @@ public final class BatchedSpline {
     }
 
     private static final class Native {
-        private static final String LIBRARY = "/native/linux-x86_64/libc2me_batched_spline.so";
+        private static final String RESOURCE = "/native/linux-x86_64/libc2me_batched_spline.so";
         private static final Linker LINKER = Linker.nativeLinker();
-        private static final MethodHandle FILL = load();
+        private static final SymbolLookup LIBRARY = load();
 
-        private static MethodHandle load() {
+        private static SymbolLookup load() {
             final String architecture = System.getProperty("os.arch").toLowerCase(Locale.ROOT);
             if (!System.getProperty("os.name").equalsIgnoreCase("Linux")
                     || !(architecture.equals("amd64") || architecture.equals("x86_64"))) {
                 throw new UnsupportedOperationException("BatchedSpline requires Linux x86-64-v3");
             }
             final SymbolLookup library;
-            try (InputStream resource = BatchedSpline.class.getResourceAsStream(LIBRARY)) {
+            try (InputStream resource = BatchedSpline.class.getResourceAsStream(RESOURCE)) {
                 if (resource == null) {
-                    throw new IllegalStateException("Missing " + LIBRARY + ". Build the native resources with Gradle.");
+                    throw new IllegalStateException("Missing " + RESOURCE + ". Build the native resources with Gradle.");
                 }
                 final Path path = Files.createTempFile("c2me-batched-spline-", ".so");
                 path.toFile().deleteOnExit();
@@ -397,7 +284,11 @@ public final class BatchedSpline {
                 throw new UnsupportedOperationException("BatchedSpline requires an x86-64-v3 CPU");
             }
 
-            return LINKER.downcallHandle(library.findOrThrow("c2me_batched_spline_fill"),
+            return library;
+        }
+
+        private static final class Generic {
+            private static final MethodHandle FILL = LINKER.downcallHandle(LIBRARY.findOrThrow("c2me_batched_spline_fill"),
                     FunctionDescriptor.ofVoid(ValueLayout.ADDRESS, ValueLayout.ADDRESS,
                             ValueLayout.JAVA_INT, ValueLayout.JAVA_INT, ValueLayout.JAVA_INT, ValueLayout.JAVA_INT,
                             ValueLayout.JAVA_LONG, ValueLayout.ADDRESS, ValueLayout.JAVA_INT, ValueLayout.ADDRESS));
