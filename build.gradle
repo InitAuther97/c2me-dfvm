@@ -75,6 +75,9 @@ loom {
 processResources {
 	dependsOn(compileNative)
 	from(nativeResources)
+	from(cSources.matching { include 'batched_spline_kernel.h' }) {
+		into 'native/linux-x86_64'
+	}
 	def resourceProperties = [
 		version: project.version,
 		loader_version: project.loader_version,

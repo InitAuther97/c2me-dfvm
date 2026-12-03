@@ -66,16 +66,18 @@ public final class BatchedSplineBenchmark {
     private static synchronized List<BenchmarkRunner.Result> run(ServerWorld world, Suite suite, String root, long originSeed,
                                                                  BenchmarkRunner.Config config) {
         LOGGER.info("Spline root={}, world seed={}, origin seed={}", root, world.getSeed(), originSeed);
+        final boolean specialize = Boolean.getBoolean(BenchmarkRunner.PROPERTY_PREFIX + "specialize");
+        final String variant = specialize ? "specialized" : "batched";
         Path dir = Path.of(".", "report", root);
         final List<BenchmarkRunner.Result> results = BenchmarkRunner.run(config.withDir(dir), () -> {
             final Workload workload = new Workload(world, suite, root, originSeed);
-            workload.setup();
+            workload.setup(specialize);
             LOGGER.info("Prefilled region: {}", workload.region);
             return List.of(
                     new BenchmarkRunner.Benchmark<>("vanilla", new SplineOperation(workload::fillVanilla, workload.output)),
-                    new BenchmarkRunner.Benchmark<>("batched", new SplineOperation(workload::fillBatched, workload.output)));
+                    new BenchmarkRunner.Benchmark<>(variant, new SplineOperation(workload::fillBatched, workload.output)));
         }, LOGGER);
-        LOGGER.info("{}: vanilla/batched time ratio {}", root,
+        LOGGER.info("{}: vanilla/{} time ratio {}", root, variant,
                 results.getFirst().nanosPerOperation() / results.get(1).nanosPerOperation());
         return results;
     }
@@ -146,7 +148,7 @@ public final class BatchedSplineBenchmark {
             this.originSeed = originSeed;
         }
 
-        private void setup() {
+        private void setup(boolean specialize) {
             final SplittableRandom random = new SplittableRandom(originSeed);
             final int originX = random.nextInt(-7_499_996, 7_499_997) * 4;
             final int originZ = random.nextInt(-7_499_996, 7_499_997) * 4;
@@ -168,7 +170,9 @@ public final class BatchedSplineBenchmark {
             evaluator = Spline.toFunction(spline);
             final ArrayList<float[]> compiledInputs = new ArrayList<>();
             final BatchedSpline batched = new BatchedSpline(spline, coordinate -> compiledInputs.add(coordinate.values));
-            batchedFill = batched.prepareFill(output, compiledInputs.toArray(float[][]::new));
+            final float[][] inputArrays = compiledInputs.toArray(float[][]::new);
+            batchedFill = specialize ? batched.prepareSpecializedFill(output, inputArrays)
+                    : batched.prepareFill(output, inputArrays);
 
         }
 

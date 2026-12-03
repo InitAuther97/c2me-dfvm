@@ -66,8 +66,8 @@ public final class BatchedSpline {
         final Builder<I> builder = new Builder<>(Objects.requireNonNull(coordinateConsumer));
         final int rootId = builder.compile(Objects.requireNonNull(spline));
         final Node[] executionOrder = new Node[builder.compiledNodes.size()];
-        builder.schedule(rootId, executionOrder);
-        this.program = NativeProgram.create(executionOrder);
+        final int slotCount = builder.schedule(rootId, executionOrder);
+        this.program = NativeProgram.create(executionOrder, slotCount);
         this.coordinateCount = builder.coordinateIndices.size();
         this.batchCapacity = batchCount * LANES;
     }
@@ -98,7 +98,7 @@ public final class BatchedSpline {
         final MemorySegment outputElements = outputSegment(output, count);
         workspace.ensureCapacity(count);
         copyCoordinates(count, coordinateInputs, workspace.coordinates);
-        fill(count, outputElements, workspace);
+        fill(count, outputElements, workspace, null);
     }
 
     /**
@@ -106,21 +106,31 @@ public final class BatchedSpline {
      * The returned operation borrows the output array and writes it on each invocation.
      */
     public Runnable prepareFill(SampleBuffer output, float[][] coordinateInputs) {
+        return prepareFill(output, coordinateInputs, false);
+    }
+
+    /** Compiles a Clang kernel for this spline before returning the prepared operation. */
+    public Runnable prepareSpecializedFill(SampleBuffer output, float[][] coordinateInputs) {
+        return prepareFill(output, coordinateInputs, true);
+    }
+
+    private Runnable prepareFill(SampleBuffer output, float[][] coordinateInputs, boolean specialize) {
         final int count = output.count();
         final MemorySegment outputElements = outputSegment(output, count);
         final Workspace workspace = createWorkspace();
         workspace.ensureCapacity(count);
         copyCoordinates(count, coordinateInputs, workspace.coordinates);
-        return () -> fill(count, outputElements, workspace);
+        final MethodHandle kernel = specialize && count != 0 ? program.specialize(batchCapacity) : null;
+        return () -> fill(count, outputElements, workspace, kernel);
     }
 
     public static int paddedCoordinateLength(int count) {
         return Math.multiplyExact(Math.ceilDiv(count, LANES), LANES);
     }
 
-    private void fill(int count, MemorySegment output, Workspace workspace) {
+    private void fill(int count, MemorySegment output, Workspace workspace, MethodHandle kernel) {
         if (count == 0) return;
-        program.fill(batchCapacity, workspace.coordinates, count, workspace.output);
+        program.fill(batchCapacity, workspace.coordinates, count, workspace.output, kernel);
         MemorySegment.copy(workspace.output, 0, output, 0, (long) count * Float.BYTES);
     }
 
@@ -153,11 +163,18 @@ public final class BatchedSpline {
                         float[] endpointValues, boolean hasChildren) {}
 
     /** Native descriptors and knot tables are shared by every fill of one compiled spline. */
-    private record NativeProgram(MemorySegment nodes, MemorySegment tables, int nodeCount) {
-        // Five uint32_t fields in struct spline_node in batched_spline.c.
-        private static final int NODE_FIELDS = 5;
+    private record NativeProgram(MemorySegment nodes, MemorySegment tables, int nodeCount,
+                                 int bucketCount, int slotCount, long prepareMask) {
+        // Six uint32_t fields in struct spline_node in batched_spline.c.
+        private static final int COORDINATE = 0;
+        private static final int KNOT_COUNT = 1;
+        private static final int RESULT_SLOT = 2;
+        private static final int TABLE_OFFSET = 3;
+        private static final int HAS_CHILDREN = 4;
+        private static final int BUCKET_ROW = 5;
+        private static final int NODE_FIELDS = 6;
 
-        private static NativeProgram create(Node[] executionOrder) {
+        private static NativeProgram create(Node[] executionOrder, int slotCount) {
             final Arena arena = Arena.ofAuto();
             final MemorySegment nodes = arena.allocate(ValueLayout.JAVA_INT, (long) executionOrder.length * NODE_FIELDS);
             int tableElements = 0;
@@ -166,30 +183,177 @@ public final class BatchedSpline {
             }
             final MemorySegment tables = arena.allocate((long) tableElements * Float.BYTES, VECTOR_ALIGNMENT);
             int tableOffset = 0;
+            int bucketCount = 0;
+            long prepareMask = 0L;
             for (Node node : executionOrder) {
                 final int count = node.locations.length;
                 final int stride = paddedCoordinateLength(count);
                 final int field = node.id * NODE_FIELDS;
-                nodes.setAtIndex(ValueLayout.JAVA_INT, field, node.coordinate);
-                nodes.setAtIndex(ValueLayout.JAVA_INT, field + 1, count);
-                nodes.setAtIndex(ValueLayout.JAVA_INT, field + 2, node.resultSlot);
-                nodes.setAtIndex(ValueLayout.JAVA_INT, field + 3, tableOffset);
-                nodes.setAtIndex(ValueLayout.JAVA_INT, field + 4, node.hasChildren ? 1 : 0);
+                nodes.setAtIndex(ValueLayout.JAVA_INT, field + COORDINATE, node.coordinate);
+                nodes.setAtIndex(ValueLayout.JAVA_INT, field + KNOT_COUNT, count);
+                nodes.setAtIndex(ValueLayout.JAVA_INT, field + RESULT_SLOT, node.resultSlot);
+                nodes.setAtIndex(ValueLayout.JAVA_INT, field + TABLE_OFFSET, tableOffset);
+                nodes.setAtIndex(ValueLayout.JAVA_INT, field + HAS_CHILDREN, node.hasChildren ? 1 : 0);
+                if (node.hasChildren) {
+                    prepareMask |= 1L << node.id;
+                    if (count > 1) {
+                        nodes.setAtIndex(ValueLayout.JAVA_INT, field + BUCKET_ROW, bucketCount++);
+                    }
+                }
 
                 MemorySegment.copy(node.locations, 0, tables, ValueLayout.JAVA_FLOAT, (long) tableOffset * Float.BYTES, count);
                 MemorySegment.copy(node.derivatives, 0, tables, ValueLayout.JAVA_FLOAT,
                         (long) (tableOffset + stride) * Float.BYTES, count);
                 MemorySegment.copy(node.endpointValues, 0, tables, ValueLayout.JAVA_FLOAT,
-                        (long) (tableOffset + 2 * stride) * Float.BYTES, count);
+                        (tableOffset + 2L * stride) * Float.BYTES, count);
                 tableOffset += 3 * stride;
             }
-            return new NativeProgram(nodes.asReadOnly(), tables.asReadOnly(), executionOrder.length);
+            return new NativeProgram(nodes.asReadOnly(), tables.asReadOnly(), executionOrder.length,
+                    bucketCount, slotCount, prepareMask);
         }
 
-        private void fill(int batchCapacity, MemorySegment coordinates, int count, MemorySegment output) {
-            final MethodHandle fill = Native.FILL;
+        private MethodHandle specialize(int batchCapacity) {
+            final StringBuilder source = new StringBuilder("""
+                    #include "batched_spline_kernel.h"
+
+                    _Alignas(32) static const float tables[] = {
+                    """);
+            for (int i = 0; i < tables.byteSize() / Float.BYTES; i++) {
+                if (i % LANES == 0) source.append("    ");
+                source.append(cFloat(tables.getAtIndex(ValueLayout.JAVA_FLOAT, i))).append(',');
+                source.append(i % LANES == LANES - 1 ? '\n' : ' ');
+            }
+            source.append("};\n\n");
+
+            final String mask = cBits(prepareMask);
+            source.append(cFormat("""
+                    __attribute__((visibility("default")))
+                    void c2me_batched_spline_specialized(const float *coordinates, uint32_t sample_count, float *output) {
+                        const size_t coordinate_stride = padded_count(sample_count);
+                    %s
+                        _Alignas(32) float results[%d * RESULT_STRIDE];
+                        for (size_t base = 0; base < sample_count; base += %d) {
+                            const size_t remaining = sample_count - base;
+                            const size_t lanes = padded_count(remaining < %d ? remaining : %d);
+                            uint64_t requested = %s;
+                            uint64_t pending = requested & %s;
+                            while (pending) {
+                                const unsigned id = 63u - (unsigned)__builtin_clzll(pending);
+                                switch (id) {
+                    """, bucketCount == 0 ? "" : cFormat("    uint8_t buckets[%d];", bucketCount * batchCapacity),
+                    slotCount, batchCapacity,
+                    batchCapacity, batchCapacity, cBits(1L << (nodeCount - 1)), mask));
+            appendPrepareCases(source, batchCapacity);
+            source.append(cFormat("""
+                                    default: __builtin_unreachable();
+                                    }
+                                    pending = requested & %s & ((UINT64_C(1) << id) - 1);
+                                }
+                                while (requested) {
+                                    const unsigned id = (unsigned)__builtin_ctzll(requested);
+                                    requested &= requested - 1;
+                                    switch (id) {
+                    """, mask));
+            appendEvaluateCases(source, batchCapacity);
+            source.append("""
+                                    default: __builtin_unreachable();
+                                    }
+                                }
+                            }
+                        }
+                    """);
+            return BatchedSplineSpecializer.compile(source.toString(), Native.LINKER);
+        }
+
+        private void appendPrepareCases(StringBuilder source, int batchCapacity) {
+            for (int id = 0; id < nodeCount; id++) {
+                if ((prepareMask & (1L << id)) == 0) continue;
+                final int knots = nodeField(id, KNOT_COUNT);
+                final int location = nodeField(id, TABLE_OFFSET);
+                final int endpoint = location + 2 * paddedCoordinateLength(knots);
+                final String request;
+                if (knots == 1) {
+                    final int child = Float.floatToRawIntBits(tables.getAtIndex(ValueLayout.JAVA_FLOAT, endpoint))
+                            & (MAX_NODES - 1);
+                    request = cBits(1L << child);
+                } else {
+                    request = cFormat("prepare_knots(%d, tables + %d, tables + %d, %s, buckets + %d, lanes, %d, %d)",
+                            knots, location, endpoint, inputAt(id), nodeField(id, BUCKET_ROW) * batchCapacity,
+                            tableVectors(knots), searchSteps(knots));
+                }
+                source.append(cFormat("                case %d: requested |= %s; break;\n", id, request));
+            }
+        }
+
+        private void appendEvaluateCases(StringBuilder source, int batchCapacity) {
+            for (int id = 0; id < nodeCount; id++) {
+                final int knots = nodeField(id, KNOT_COUNT);
+                final int location = nodeField(id, TABLE_OFFSET);
+                final int stride = paddedCoordinateLength(knots);
+                final boolean hasChildren = (prepareMask & (1L << id)) != 0;
+                final String output = id == nodeCount - 1 ? "output + base"
+                        : cFormat("results + %d * RESULT_STRIDE", nodeField(id, RESULT_SLOT));
+                final String evaluate;
+                if (knots == 1) {
+                    evaluate = cFormat("evaluate_one_knot(%s, tables[%d], tables[%d], tables[%d], %s, results, %s, lanes)",
+                            hasChildren, location, location + stride, location + 2 * stride, inputAt(id), output);
+                } else {
+                    final String row = hasChildren ? cFormat("buckets + %d", nodeField(id, BUCKET_ROW) * batchCapacity) : "NULL";
+                    evaluate = cFormat("evaluate_knots(%d, tables + %d, tables + %d, tables + %d, %s, %s, results, %s, lanes, %s, %d, %d)",
+                            knots, location, location + stride, location + 2 * stride, inputAt(id), row, output,
+                            hasChildren, hasChildren ? 0 : tableVectors(knots), hasChildren ? 0 : searchSteps(knots));
+                }
+                source.append(cFormat("                case %d: %s; break;\n", id, evaluate));
+            }
+        }
+
+        private int nodeField(int id, int field) {
+            return nodes.getAtIndex(ValueLayout.JAVA_INT, (long) id * NODE_FIELDS + field);
+        }
+
+        private String inputAt(int id) {
+            return cFormat("coordinates + %d * coordinate_stride + base", nodeField(id, COORDINATE));
+        }
+
+        private static int tableVectors(int knots) {
+            if (knots <= LANES) return 1;
+            if (knots <= 2 * LANES) return 2;
+            return 0;
+        }
+
+        private static int searchSteps(int knots) {
+            return Integer.SIZE - Integer.numberOfLeadingZeros(knots - 1);
+        }
+
+        private static String cBits(long value) {
+            return "UINT64_C(0x" + Long.toHexString(value) + ")";
+        }
+
+        private static String cFloat(float value) {
+            if (Float.isNaN(value)) {
+                // Clang supplies the quiet bit and takes the remaining bits from this payload.
+                final int payload = Float.floatToRawIntBits(value) & 0x003f_ffff;
+                return "__builtin_nanf(\"0x" + Integer.toHexString(payload) + "\")";
+            }
+            if (value == Float.POSITIVE_INFINITY) return "INFINITY";
+            if (value == Float.NEGATIVE_INFINITY) return "-INFINITY";
+            return Float.toHexString(value) + "f";
+        }
+
+        private static String cFormat(String format, Object... args) {
+            return String.format(Locale.ROOT, format, args);
+        }
+
+        private void fill(int batchCapacity, MemorySegment coordinates, int count, MemorySegment output,
+                          MethodHandle kernel) {
+            final MethodHandle generic = kernel == null ? Native.FILL : null;
             try {
-                fill.invokeExact(nodes, tables, nodeCount, batchCapacity, coordinates, count, output);
+                if (kernel == null) {
+                    generic.invokeExact(nodes, tables, nodeCount, bucketCount, slotCount, batchCapacity, prepareMask,
+                            coordinates, count, output);
+                } else {
+                    kernel.invokeExact(coordinates, count, output);
+                }
             } catch (Throwable cause) {
                 throw new AssertionError("Native spline fill failed", cause);
             }
@@ -198,6 +362,7 @@ public final class BatchedSpline {
 
     private static final class Native {
         private static final String LIBRARY = "/native/linux-x86_64/libc2me_batched_spline.so";
+        private static final Linker LINKER = Linker.nativeLinker();
         private static final MethodHandle FILL = load();
 
         private static MethodHandle load() {
@@ -219,8 +384,7 @@ public final class BatchedSpline {
                 throw new UncheckedIOException("Could not load the native spline library", cause);
             }
 
-            final Linker linker = Linker.nativeLinker();
-            final MethodHandle supported = linker.downcallHandle(
+            final MethodHandle supported = LINKER.downcallHandle(
                     library.findOrThrow("c2me_batched_spline_supported"),
                     FunctionDescriptor.of(ValueLayout.JAVA_INT));
             final int cpuSupported;
@@ -233,10 +397,10 @@ public final class BatchedSpline {
                 throw new UnsupportedOperationException("BatchedSpline requires an x86-64-v3 CPU");
             }
 
-            return linker.downcallHandle(library.findOrThrow("c2me_batched_spline_fill"),
+            return LINKER.downcallHandle(library.findOrThrow("c2me_batched_spline_fill"),
                     FunctionDescriptor.ofVoid(ValueLayout.ADDRESS, ValueLayout.ADDRESS,
-                            ValueLayout.JAVA_INT, ValueLayout.JAVA_INT, ValueLayout.ADDRESS,
-                            ValueLayout.JAVA_INT, ValueLayout.ADDRESS));
+                            ValueLayout.JAVA_INT, ValueLayout.JAVA_INT, ValueLayout.JAVA_INT, ValueLayout.JAVA_INT,
+                            ValueLayout.JAVA_LONG, ValueLayout.ADDRESS, ValueLayout.JAVA_INT, ValueLayout.ADDRESS));
         }
     }
 
@@ -311,7 +475,7 @@ public final class BatchedSpline {
         }
 
         /** Fills endpoint tables with final node IDs and reuses result slots after their last use. */
-        private void schedule(int rootId, Node[] executionOrder) {
+        private int schedule(int rootId, Node[] executionOrder) {
             final int nodeCount = compiledNodes.size();
             final BigInteger[] operands = new BigInteger[nodeCount];
             for (int id = 0; id < nodeCount; id++) operands[id] = compiledNodes.get(id).inputs;
@@ -348,6 +512,7 @@ public final class BatchedSpline {
                 nodesByTemporaryId[temporaryId] = node;
                 executionOrder[id] = node;
             }
+            return slotCount;
         }
     }
 
