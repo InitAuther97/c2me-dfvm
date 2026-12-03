@@ -1,7 +1,6 @@
 package com.ishland.c2me.opts.dfc.common.poc.benchmark;
 
 import com.ishland.c2me.opts.dfc.common.poc.BatchedSpline;
-import jdk.incubator.vector.IntVector;
 import net.minecraft.registry.Registry;
 import net.minecraft.registry.RegistryKeys;
 import net.minecraft.server.world.ServerWorld;
@@ -25,7 +24,6 @@ import java.util.SplittableRandom;
 public final class BatchedSplineBenchmark {
 
     private static final Logger LOGGER = LogManager.getLogger(BatchedSplineBenchmark.class);
-    private static final int[] GATHER_INDICES = new int[IntVector.SPECIES_256.length()];
 
     private BatchedSplineBenchmark() {
     }
@@ -138,9 +136,7 @@ public final class BatchedSplineBenchmark {
         private SamplingRegion region;
         private SampleBuffer output;
         private ToFloatFunction<BatchInput> evaluator;
-        private BatchedSpline batched;
-        private BatchedSpline.Workspace workspace;
-        private float[][] batchedInputs;
+        private Runnable batchedFill;
         private final BatchInput input = new BatchInput();
 
         private Workload(ServerWorld world, Suite suite, String root, long originSeed) {
@@ -171,9 +167,8 @@ public final class BatchedSplineBenchmark {
                             new Coordinate(function.getRange(), densityInputs.sample(function, region))));
             evaluator = Spline.toFunction(spline);
             final ArrayList<float[]> compiledInputs = new ArrayList<>();
-            batched = new BatchedSpline(spline, coordinate -> compiledInputs.add(coordinate.values));
-            workspace = batched.createWorkspace(GATHER_INDICES);
-            batchedInputs = compiledInputs.toArray(float[][]::new);
+            final BatchedSpline batched = new BatchedSpline(spline, coordinate -> compiledInputs.add(coordinate.values));
+            batchedFill = batched.prepareFill(output, compiledInputs.toArray(float[][]::new));
 
         }
 
@@ -186,7 +181,7 @@ public final class BatchedSplineBenchmark {
         }
 
         private void fillBatched() {
-            batched.fillPrefilled(output, batchedInputs, workspace);
+            batchedFill.run();
         }
     }
 

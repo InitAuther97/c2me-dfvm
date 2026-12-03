@@ -31,13 +31,34 @@ dependencies {
 	implementation "tools.profiler:async-profiler:4.6"
 }
 
+def cSources = objects.sourceDirectorySet('c', 'C sources')
+cSources.srcDir('src/main/c')
+cSources.include('**/*.c', '**/*.h')
+sourceSets.main.extensions.add('c', cSources)
+
+def nativeResources = layout.buildDirectory.dir('generated/native-resources')
+def splineLibrary = nativeResources.map { it.file('native/linux-x86_64/libc2me_batched_spline.so') }
+def compileNative = tasks.register('compileNative', Exec) {
+	def flags = ['--target=x86_64-linux-gnu', '-std=c17', '-O3', '-march=x86-64-v3', '-ffp-contract=off', '-fPIC',
+			'-fvisibility=hidden', '-shared', '-Wl,-z,defs', '-Wall', '-Wextra']
+	inputs.files(cSources).withPathSensitivity(PathSensitivity.RELATIVE)
+	inputs.property('flags', flags)
+	outputs.file(splineLibrary)
+	def output = splineLibrary.get().asFile
+	commandLine(['clang'] + flags + ['-o', output.absolutePath] +
+			cSources.matching { include '**/*.c' }.files.sort().collect { it.absolutePath })
+	doFirst {
+		output.parentFile.mkdirs()
+	}
+}
+
 loom {
     useIntermediateMappings = true
     intermediaryUrl = 'https://repo.codemc.io/repository/relativitymc/org/relativitymc/intermediary/%1$s/intermediary-%1$s-v2.jar'
 
     runs {
         configureEach {
-            vmArg '--add-modules=jdk.incubator.vector'
+            vmArg '--enable-native-access=ALL-UNNAMED'
 			vmArg '-Dmixin.debug.export=true'
 			vmArg '-XX:+UnlockDiagnosticVMOptions'
 			vmArg '-XX:+LogCompilation'
@@ -47,24 +68,13 @@ loom {
 			vmArg '-XX:CompileCommand=dontinline,com.ishland.c2me.opts.dfc.common.poc.benchmark.BatchedSplineBenchmark::runConfigured'
 			vmArg '-XX:CompileCommand=dontinline,com.ishland.c2me.opts.dfc.common.poc.benchmark.BatchedSplineBenchmark$Workload::fillVanilla'
 			vmArg '-XX:CompileCommand=dontinline,com.ishland.c2me.opts.dfc.common.poc.benchmark.BatchedSplineBenchmark$Workload::fillBatched'
-			vmArg '-XX:CompileCommand=dontinline,com.ishland.c2me.opts.dfc.common.poc.BatchedSpline$Node8::prepare'
-			vmArg '-XX:CompileCommand=dontinline,com.ishland.c2me.opts.dfc.common.poc.BatchedSpline$Node8::prepareWithoutChildren'
-			vmArg '-XX:CompileCommand=dontinline,com.ishland.c2me.opts.dfc.common.poc.BatchedSpline$Node16::prepare'
-			vmArg '-XX:CompileCommand=dontinline,com.ishland.c2me.opts.dfc.common.poc.BatchedSpline$Node16::prepareWithoutChildren'
-			vmArg '-XX:CompileCommand=dontinline,com.ishland.c2me.opts.dfc.common.poc.BatchedSpline$NodeMulti::prepare'
-			vmArg '-XX:CompileCommand=dontinline,com.ishland.c2me.opts.dfc.common.poc.BatchedSpline$NodeMulti::prepareWithoutChildren'
-			vmArg '-XX:CompileCommand=inline,com.ishland.c2me.opts.dfc.common.poc.BatchedSpline::loadTable'
-			vmArg '-XX:CompileCommand=inline,com.ishland.c2me.opts.dfc.common.poc.BatchedSpline::storeBuckets'
-			vmArg '-XX:CompileCommand=inline,com.ishland.c2me.opts.dfc.common.poc.BatchedSpline::resolveEndpoints'
-			vmArg '-XX:CompileCommand=inline,com.ishland.c2me.opts.dfc.common.poc.BatchedSpline$Node8::findLeftKnot'
-			vmArg '-XX:CompileCommand=inline,com.ishland.c2me.opts.dfc.common.poc.BatchedSpline$Node16::findLeftKnot'
-			vmArg '-XX:CompileCommand=inline,com.ishland.c2me.opts.dfc.common.poc.BatchedSpline$Node16::select'
-			vmArg '-XX:CompileCommand=inline,com.ishland.c2me.opts.dfc.common.poc.BatchedSpline$NodeMulti::findLeftKnot'
         }
     }
 }
 
 processResources {
+	dependsOn(compileNative)
+	from(nativeResources)
 	def resourceProperties = [
 		version: project.version,
 		loader_version: project.loader_version,
@@ -79,11 +89,10 @@ processResources {
 
 tasks.withType(JavaCompile).configureEach {
 	it.options.release = 25
-    it.options.compilerArgs += ['--add-modules', 'jdk.incubator.vector']
 }
 
 tasks.withType(JavaExec).configureEach {
-    jvmArgs '--add-modules=jdk.incubator.vector'
+    jvmArgs '--enable-native-access=ALL-UNNAMED'
 }
 
 java {
