@@ -82,32 +82,30 @@ public final class BatchedSplineBenchmark {
     private static synchronized List<BenchmarkRunner.Result> run(ServerWorld world, Suite suite, String root, long originSeed,
                                                                  BenchmarkRunner.Config config) {
         LOGGER.info("Spline root={}, world seed={}, origin seed={}", root, world.getSeed(), originSeed);
-        final boolean specialize = Boolean.getBoolean(BenchmarkRunner.PROPERTY_PREFIX + "specialize");
-        final String variant = specialize ? "specialized" : "batched";
+        final Variant variant = Variant.configured();
         Path dir = Path.of(".", "report", root);
         final List<BenchmarkRunner.Result> results = BenchmarkRunner.run(config.withDir(dir), () -> {
             final Workload workload = new Workload(world, suite, root, originSeed);
-            workload.setup(specialize);
+            workload.setup(variant);
             LOGGER.info("Prefilled region: {}", workload.region);
             return List.of(
                     new BenchmarkRunner.Benchmark<>("vanilla", workload.vanillaOperation()),
-                    new BenchmarkRunner.Benchmark<>(variant, workload.batchedOperation()));
+                    new BenchmarkRunner.Benchmark<>(variant.benchmarkName, workload.batchedOperation()));
         }, LOGGER);
-        LOGGER.info("{}: vanilla/{} time ratio {}", root, variant,
+        LOGGER.info("{}: vanilla/{} time ratio {}", root, variant.benchmarkName,
                 results.getFirst().nanosPerOperation() / results.get(1).nanosPerOperation());
         return results;
     }
 
     private static void startContinuous(ServerWorld world, Suite suite, String root, long originSeed) {
         final MinecraftServer server = world.getServer();
-        final boolean specialize = Boolean.getBoolean(BenchmarkRunner.PROPERTY_PREFIX + "specialize");
+        final Variant variant = Variant.configured();
         final Workload workload = new Workload(world, suite, root, originSeed);
-        workload.setup(specialize);
+        workload.setup(variant);
         LOGGER.info("Prefilled region: {}", workload.region);
         workload.batchedOperation().verify(workload.vanillaOperation().captureReference());
 
-        final String variant = specialize ? "specialized" : "batched";
-        final ContinuousRun run = new ContinuousRun(server, workload.batchedFill, variant, root);
+        final ContinuousRun run = new ContinuousRun(server, workload.batchedFill, variant.benchmarkName, root);
         if (CONTINUOUS_RUNS.putIfAbsent(server, run) != null) return;
         try {
             if (run.start()) return;
@@ -197,6 +195,22 @@ public final class BatchedSplineBenchmark {
         }
     }
 
+    private enum Variant {
+        GENERIC("batched"), STATIC_DATA("static-data"), SPECIALIZED("specialized");
+
+        private final String benchmarkName;
+
+        Variant(String benchmarkName) {
+            this.benchmarkName = benchmarkName;
+        }
+
+        private static Variant configured() {
+            final String value = System.getProperty(BenchmarkRunner.PROPERTY_PREFIX + "specialize", "false");
+            if (value.equalsIgnoreCase("data")) return STATIC_DATA;
+            return Boolean.parseBoolean(value) ? SPECIALIZED : GENERIC;
+        }
+    }
+
     private enum Suite {
         TERRALITH("Terralith", "offset,factor,jaggedness," + TerralithSplineFixtures.FINAL_DENSITY),
         JJTHUNDER("JJThunder to the Max", JJThunderSplineFixtures.UNFIXED_OLD + "," + JJThunderSplineFixtures.CAVE_SMALL);
@@ -260,7 +274,7 @@ public final class BatchedSplineBenchmark {
             this.originSeed = originSeed;
         }
 
-        private void setup(boolean specialize) {
+        private void setup(Variant variant) {
             final SplittableRandom random = new SplittableRandom(originSeed);
             final int originX = random.nextInt(-7_499_996, 7_499_997) * 4;
             final int originZ = random.nextInt(-7_499_996, 7_499_997) * 4;
@@ -282,8 +296,11 @@ public final class BatchedSplineBenchmark {
             evaluator = Spline.toFunction(spline);
             final ArrayList<float[]> compiledInputs = new ArrayList<>();
             final Consumer<Coordinate> collectInput = coordinate -> compiledInputs.add(coordinate.values);
-            final BatchedSpline batched = specialize ? BatchedSpline.specialized(spline, collectInput)
-                    : new BatchedSpline(spline, collectInput);
+            final BatchedSpline batched = switch (variant) {
+                case GENERIC -> new BatchedSpline(spline, collectInput);
+                case STATIC_DATA -> BatchedSpline.withStaticData(spline, collectInput);
+                case SPECIALIZED -> BatchedSpline.specialized(spline, collectInput);
+            };
             batchedFill = batched.prepareNativeFill(output.count(), compiledInputs.toArray(float[][]::new));
 
         }

@@ -59,7 +59,18 @@ public final class BatchedSpline {
      */
     public <I extends ToFloatFunction<?>> BatchedSpline(
             Spline<I> spline, Consumer<? super I> coordinateConsumer, int batchCount) {
-        this(spline, coordinateConsumer, batchCount, false);
+        this(spline, coordinateConsumer, batchCount, ProgramMode.GENERIC);
+    }
+
+    /** Compiles the scheduled node and knot tables into C and uses the generic execution loop. */
+    public static <I extends ToFloatFunction<?>> BatchedSpline withStaticData(
+            Spline<I> spline, Consumer<? super I> coordinateConsumer) {
+        return withStaticData(spline, coordinateConsumer, DEFAULT_BATCH_SIZE);
+    }
+
+    public static <I extends ToFloatFunction<?>> BatchedSpline withStaticData(
+            Spline<I> spline, Consumer<? super I> coordinateConsumer, int batchCount) {
+        return new BatchedSpline(spline, coordinateConsumer, batchCount, ProgramMode.STATIC_DATA);
     }
 
     /** Compiles a Clang kernel for the scheduled graph using the default batch size. */
@@ -70,11 +81,11 @@ public final class BatchedSpline {
 
     public static <I extends ToFloatFunction<?>> BatchedSpline specialized(
             Spline<I> spline, Consumer<? super I> coordinateConsumer, int batchCount) {
-        return new BatchedSpline(spline, coordinateConsumer, batchCount, true);
+        return new BatchedSpline(spline, coordinateConsumer, batchCount, ProgramMode.SWITCH);
     }
 
     private <I extends ToFloatFunction<?>> BatchedSpline(
-            Spline<I> spline, Consumer<? super I> coordinateConsumer, int batchCount, boolean specialize) {
+            Spline<I> spline, Consumer<? super I> coordinateConsumer, int batchCount, ProgramMode mode) {
         if (batchCount <= 0 || batchCount > DEFAULT_BATCH_SIZE) {
             throw new IllegalArgumentException("Vector group count must be between 1 and " + DEFAULT_BATCH_SIZE);
         }
@@ -82,10 +93,11 @@ public final class BatchedSpline {
         final int rootId = builder.compile(Objects.requireNonNull(spline));
         final Node[] executionOrder = new Node[builder.compiledNodes.size()];
         final int slotCount = builder.schedule(rootId, executionOrder);
-        this.program = specialize
-                ? new SpecializedProgram(BatchedSplineSpecializer.compile(
-                        executionOrder, slotCount, batchCount, Native.LINKER))
-                : NativeProgram.create(executionOrder, slotCount, batchCount);
+        this.program = switch (mode) {
+            case GENERIC -> NativeProgram.create(executionOrder, slotCount, batchCount);
+            case STATIC_DATA, SWITCH -> new SpecializedProgram(BatchedSplineSpecializer.compile(
+                    executionOrder, slotCount, batchCount, mode == ProgramMode.STATIC_DATA, Native.LINKER));
+        };
         this.coordinateCount = builder.coordinateIndices.size();
     }
 
@@ -193,6 +205,10 @@ public final class BatchedSpline {
     record Node(int id, int resultSlot, int coordinate, float[] locations, float[] derivatives,
                 float[] endpointValues, boolean hasChildren) {}
 
+    private enum ProgramMode {
+        GENERIC, STATIC_DATA, SWITCH
+    }
+
     private interface Program {
         void fill(MemorySegment coordinates, int groupCount, MemorySegment output);
 
@@ -223,7 +239,7 @@ public final class BatchedSpline {
     /** Native descriptors and knot tables are shared by every fill of one compiled spline. */
     private record NativeProgram(MemorySegment nodes, MemorySegment tables, int nodeCount,
                                  int bucketCount, int slotCount, int batchCount, long prepareMask) implements Program {
-        // Six uint32_t fields in struct spline_node in batched_spline.c.
+        // Six uint32_t fields in struct spline_node in batched_spline_graph.h.
         private static final int COORDINATE = 0;
         private static final int KNOT_COUNT = 1;
         private static final int RESULT_SLOT = 2;

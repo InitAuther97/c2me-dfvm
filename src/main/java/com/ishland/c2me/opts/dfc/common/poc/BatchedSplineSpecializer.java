@@ -12,6 +12,7 @@ import java.lang.foreign.MemorySegment;
 import java.lang.foreign.SymbolLookup;
 import java.lang.foreign.ValueLayout;
 import java.lang.invoke.MethodHandle;
+import java.net.http.HttpClient;
 import java.nio.file.Files;
 import java.nio.file.Path;
 import java.util.Locale;
@@ -25,6 +26,7 @@ import static com.ishland.c2me.opts.dfc.common.poc.BatchedSpline.knotTableStride
 final class BatchedSplineSpecializer {
 
     private static final String HEADER = "batched_spline_kernel.h";
+    private static final String GRAPH_HEADER = "batched_spline_graph.h";
     private static final String TARGET = "x86-64-v3";
     // The generated source includes the full graph and scratch schedule. The target is fixed.
     private static final Map<String, Kernel> KERNELS = new ConcurrentHashMap<>();
@@ -34,12 +36,45 @@ final class BatchedSplineSpecializer {
     private BatchedSplineSpecializer() {
     }
 
-    static Kernel compile(Node[] executionOrder, int slotCount, int batchCount, Linker linker) {
-        final String source = generateSource(executionOrder, slotCount, batchCount);
-        return KERNELS.computeIfAbsent(source, code -> compileKernel(code, linker));
+    static Kernel compile(Node[] executionOrder, int slotCount, int batchCount, boolean staticData, Linker linker) {
+        final String source = staticData ? generateStaticDataSource(executionOrder, slotCount, batchCount)
+                : generateSwitchSource(executionOrder, slotCount, batchCount);
+        return KERNELS.computeIfAbsent(source, code -> compileKernel(code, staticData, linker));
     }
 
-    private static String generateSource(Node[] executionOrder, int slotCount, int batchCount) {
+    private static String generateStaticDataSource(Node[] executionOrder, int slotCount, int batchCount) {
+        final StringBuilder source = new StringBuilder("#include \"" + GRAPH_HEADER + "\"\n\n");
+        source.append("_Alignas(32) static const float tables[] = {\n");
+        final StringBuilder nodes = new StringBuilder("static const struct spline_node nodes[] = {\n");
+        int tableOffset = 0;
+        int bucketCount = 0;
+        long prepareMask = 0L;
+        for (Node node : executionOrder) {
+            final int knots = node.locations().length;
+            final int stride = knotTableStride(knots);
+            appendValues(source, node.locations(), stride);
+            appendValues(source, node.derivatives(), stride);
+            appendValues(source, node.endpointValues(), stride);
+
+            if (node.hasChildren()) prepareMask |= 1L << node.id();
+            final int bucketRow = node.hasChildren() && knots > 1 ? bucketCount++ : 0;
+            nodes.append(cFormat("""
+                        { .coordinate = %d, .knot_count = %d, .result_slot = %d,
+                          .table_offset = %d, .has_children = %d, .bucket_row = %d },
+                    """, node.coordinate(), knots, node.resultSlot(), tableOffset, node.hasChildren() ? 1 : 0, bucketRow));
+            tableOffset += 3 * stride;
+        }
+        source.append("};\n\n").append(nodes).append("};\n\n");
+        source.append(cFormat("""
+                __attribute__((visibility("default")))
+                void c2me_batched_spline_specialized(const float *coordinates, uint32_t group_count, float *output) {
+                    fill_spline_graph(nodes, tables, %d, %d, %d, %d, %s, coordinates, group_count, output);
+                }
+                """, executionOrder.length, bucketCount, slotCount, batchCount, cBits(prepareMask)));
+        return source.toString();
+    }
+
+    private static String generateSwitchSource(Node[] executionOrder, int slotCount, int batchCount) {
         final StringBuilder source = new StringBuilder("#include \"" + HEADER + "\"\n\n");
         final int bucketStride = batchCount * LANES;
         int bucketCount = 0;
@@ -138,12 +173,16 @@ final class BatchedSplineSpecializer {
 
     private static void appendTable(StringBuilder source, String name, float[] values) {
         source.append(cFormat("_Alignas(32) static const float %s[%d] = {\n", name, knotTableStride(values.length)));
-        for (int i = 0; i < values.length; i++) {
-            if (i % LANES == 0) source.append("    ");
-            source.append(cFloat(values[i])).append(',');
-            source.append(i % LANES == LANES - 1 || i == values.length - 1 ? '\n' : ' ');
-        }
+        appendValues(source, values, values.length);
         source.append("};\n");
+    }
+
+    private static void appendValues(StringBuilder source, float[] values, int count) {
+        for (int i = 0; i < count; i++) {
+            if (i % LANES == 0) source.append("    ");
+            source.append(i < values.length ? cFloat(values[i]) : "0.0f").append(',');
+            source.append(i % LANES == LANES - 1 || i == count - 1 ? '\n' : ' ');
+        }
     }
 
     private static String inputAt(Node node) {
@@ -179,23 +218,27 @@ final class BatchedSplineSpecializer {
         return String.format(Locale.ROOT, format, args);
     }
 
-    private static Kernel compileKernel(String source, Linker linker) {
+    private static void copyHeader(Path directory, String header) throws IOException {
+        try (InputStream resource = BatchedSplineSpecializer.class.getResourceAsStream("/native/linux-x86_64/" + header)) {
+            if (resource == null) throw new IOException("Missing native resource " + header);
+            Files.copy(resource, directory.resolve(header));
+        }
+    }
+
+    private static Kernel compileKernel(String source, boolean staticData, Linker linker) {
         try {
             final Path directory = Files.createTempDirectory("c2me-spline-kernel-");
-            final Path header = directory.resolve(HEADER);
             final Path input = directory.resolve("kernel.c");
             final Path output = directory.resolve("kernel.so");
             final Path log = directory.resolve("clang.log");
             try {
-                try (InputStream resource = BatchedSplineSpecializer.class.getResourceAsStream("/native/linux-x86_64/" + HEADER)) {
-                    if (resource == null) throw new IOException("Missing native resource " + HEADER);
-                    Files.copy(resource, header);
-                }
+                copyHeader(directory, HEADER);
+                if (staticData) copyHeader(directory, GRAPH_HEADER);
                 Files.writeString(input, source);
                 final Process clang = new ProcessBuilder("clang", "--target=x86_64-linux-gnu", "-march=" + TARGET,
                         "-std=c17", "-O3", "-ffp-contract=off", "-fPIC", "-fvisibility=hidden", "-shared",
                         "-Wl,-z,defs", "-o", output.toString(), input.toString())
-                        .redirectErrorStream(true).redirectOutput(log.toFile()).start();
+                        .redirectErrorStream(true).redirectOutput(ProcessBuilder.Redirect.INHERIT).start();
                 final int status;
                 try {
                     status = clang.waitFor();
@@ -205,8 +248,7 @@ final class BatchedSplineSpecializer {
                     throw new IllegalStateException("Interrupted while compiling the spline kernel", cause);
                 }
                 if (status != 0) {
-                    throw new IllegalStateException("Clang failed to compile the spline kernel (" + status + ")\n"
-                            + Files.readString(log));
+                    throw new IllegalStateException("Clang failed to compile the spline kernel (" + status + ")\n");
                 }
 
                 final SymbolLookup library = SymbolLookup.libraryLookup(output, Arena.global());
@@ -216,7 +258,8 @@ final class BatchedSplineSpecializer {
             } finally {
 //                Files.deleteIfExists(log);
 //                Files.deleteIfExists(input);
-//                Files.deleteIfExists(header);
+//                Files.deleteIfExists(directory.resolve(HEADER));
+//                Files.deleteIfExists(directory.resolve(GRAPH_HEADER));
 //                Files.deleteIfExists(output);
 //                Files.deleteIfExists(directory);
             }
