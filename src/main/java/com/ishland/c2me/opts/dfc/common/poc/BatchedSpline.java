@@ -125,10 +125,23 @@ public final class BatchedSpline {
     public Runnable prepareFill(SampleBuffer output, float[][] coordinateInputs) {
         final int count = output.count();
         final MemorySegment outputElements = outputSegment(output, count);
+        final Workspace workspace = prepareWorkspace(count, coordinateInputs);
+        return () -> fill(count, outputElements, workspace);
+    }
+
+    /** Prepares repeated fills whose results stay in native memory. */
+    public NativeFill prepareNativeFill(int count, float[][] coordinateInputs) {
+        if (count < 0) {
+            throw new IllegalArgumentException("Sample count must be nonnegative");
+        }
+        return new NativeFill(prepareWorkspace(count, coordinateInputs), count);
+    }
+
+    private Workspace prepareWorkspace(int count, float[][] coordinateInputs) {
         final Workspace workspace = createWorkspace();
         workspace.ensureCapacity(count);
         copyCoordinates(count, coordinateInputs, workspace.coordinates);
-        return () -> fill(count, outputElements, workspace);
+        return workspace;
     }
 
     public static int paddedCoordinateLength(int count) {
@@ -142,8 +155,14 @@ public final class BatchedSpline {
 
     private void fill(int count, MemorySegment output, Workspace workspace) {
         if (count == 0) return;
-        program.fill(workspace.coordinates, Math.ceilDiv(count, LANES), workspace.output);
+        fillNative(workspace, Math.ceilDiv(count, LANES));
         MemorySegment.copy(workspace.output, 0, output, 0, (long) count * Float.BYTES);
+    }
+
+    private void fillNative(Workspace workspace, int groupCount) {
+        if (groupCount != 0) {
+            program.fill(workspace.coordinates, groupCount, workspace.output);
+        }
     }
 
     private static MemorySegment outputSegment(SampleBuffer output, int count) {
@@ -176,15 +195,27 @@ public final class BatchedSpline {
 
     private interface Program {
         void fill(MemorySegment coordinates, int groupCount, MemorySegment output);
+
+        long repeat(MemorySegment coordinates, int groupCount, MemorySegment output, MemorySegment stop);
     }
 
-    private record SpecializedProgram(MethodHandle kernel) implements Program {
+    private record SpecializedProgram(BatchedSplineSpecializer.Kernel kernel) implements Program {
         @Override
         public void fill(MemorySegment coordinates, int groupCount, MemorySegment output) {
             try {
-                kernel.invokeExact(coordinates, groupCount, output);
+                kernel.fill().invokeExact(coordinates, groupCount, output);
             } catch (Throwable cause) {
                 throw new AssertionError("Native spline fill failed", cause);
+            }
+        }
+
+        @Override
+        public long repeat(MemorySegment coordinates, int groupCount, MemorySegment output, MemorySegment stop) {
+            final MethodHandle repeat = Native.Continuous.SPECIALIZED;
+            try {
+                return (long) repeat.invokeExact(kernel.entryPoint(), coordinates, groupCount, output, stop);
+            } catch (Throwable cause) {
+                throw new AssertionError("Continuous native spline fill failed", cause);
             }
         }
     }
@@ -249,6 +280,17 @@ public final class BatchedSpline {
                 throw new AssertionError("Native spline fill failed", cause);
             }
         }
+
+        @Override
+        public long repeat(MemorySegment coordinates, int groupCount, MemorySegment output, MemorySegment stop) {
+            final MethodHandle repeat = Native.Continuous.GENERIC;
+            try {
+                return (long) repeat.invokeExact(nodes, tables, nodeCount, bucketCount, slotCount, batchCount, prepareMask,
+                        coordinates, groupCount, output, stop);
+            } catch (Throwable cause) {
+                throw new AssertionError("Continuous native spline fill failed", cause);
+            }
+        }
     }
 
     private static final class Native {
@@ -291,11 +333,22 @@ public final class BatchedSpline {
             return library;
         }
 
+        private static final FunctionDescriptor GENERIC_FILL = FunctionDescriptor.ofVoid(ValueLayout.ADDRESS, ValueLayout.ADDRESS,
+                ValueLayout.JAVA_INT, ValueLayout.JAVA_INT, ValueLayout.JAVA_INT, ValueLayout.JAVA_INT,
+                ValueLayout.JAVA_LONG, ValueLayout.ADDRESS, ValueLayout.JAVA_INT, ValueLayout.ADDRESS);
+
         private static final class Generic {
-            private static final MethodHandle FILL = LINKER.downcallHandle(LIBRARY.findOrThrow("c2me_batched_spline_fill"),
-                    FunctionDescriptor.ofVoid(ValueLayout.ADDRESS, ValueLayout.ADDRESS,
-                            ValueLayout.JAVA_INT, ValueLayout.JAVA_INT, ValueLayout.JAVA_INT, ValueLayout.JAVA_INT,
-                            ValueLayout.JAVA_LONG, ValueLayout.ADDRESS, ValueLayout.JAVA_INT, ValueLayout.ADDRESS));
+            private static final MethodHandle FILL = LINKER.downcallHandle(
+                    LIBRARY.findOrThrow("c2me_batched_spline_fill"), GENERIC_FILL);
+        }
+
+        private static final class Continuous {
+            private static final MethodHandle GENERIC = LINKER.downcallHandle(LIBRARY.findOrThrow("c2me_batched_spline_repeat"),
+                    GENERIC_FILL.changeReturnLayout(ValueLayout.JAVA_LONG).appendArgumentLayouts(ValueLayout.ADDRESS));
+            private static final MethodHandle SPECIALIZED = LINKER.downcallHandle(
+                    LIBRARY.findOrThrow("c2me_batched_spline_repeat_specialized"),
+                    FunctionDescriptor.of(ValueLayout.JAVA_LONG, ValueLayout.ADDRESS, ValueLayout.ADDRESS,
+                            ValueLayout.JAVA_INT, ValueLayout.ADDRESS, ValueLayout.ADDRESS));
         }
     }
 
@@ -408,6 +461,38 @@ public final class BatchedSpline {
                 executionOrder[id] = node;
             }
             return slotCount;
+        }
+    }
+
+    /** A reusable fill with a native result buffer. Use from one thread at a time. */
+    public static final class NativeFill implements Runnable {
+        private final Workspace workspace;
+        private final int groupCount;
+        private final MemorySegment output;
+
+        private NativeFill(Workspace workspace, int count) {
+            this.workspace = workspace;
+            this.groupCount = Math.ceilDiv(count, LANES);
+            this.output = workspace.output.asSlice(0, (long) count * Float.BYTES);
+        }
+
+        /** The valid samples from the latest fill, excluding SIMD padding. */
+        public MemorySegment output() {
+            return output;
+        }
+
+        @Override
+        public void run() {
+            workspace.owner.fillNative(workspace, groupCount);
+        }
+
+        /** Repeats fills until the shared native int flag becomes nonzero. Returns the completed fill count. */
+        public long runContinuously(MemorySegment stop) {
+            if (!stop.isNative() || stop.byteSize() < Integer.BYTES || (stop.address() & (Integer.BYTES - 1)) != 0) {
+                throw new IllegalArgumentException("Stop flag must contain an aligned native int");
+            }
+            if (groupCount == 0) return 0;
+            return workspace.owner.program.repeat(workspace.coordinates, groupCount, workspace.output, stop);
         }
     }
 

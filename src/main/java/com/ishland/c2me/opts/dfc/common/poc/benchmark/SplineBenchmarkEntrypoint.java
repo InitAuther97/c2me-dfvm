@@ -14,5 +14,6 @@ public final class SplineBenchmarkEntrypoint implements ModInitializer {
         ServerLifecycleEvents.SERVER_STARTED.register(server -> CompletableFuture
                 .delayedExecutor(1000, TimeUnit.MILLISECONDS, server)
                 .execute(() -> BatchedSplineBenchmark.runConfigured(server.getOverworld())));
+        ServerLifecycleEvents.SERVER_STOPPING.register(BatchedSplineBenchmark::stopContinuous);
     }
 }

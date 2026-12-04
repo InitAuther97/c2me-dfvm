@@ -8,6 +8,7 @@ import java.io.UncheckedIOException;
 import java.lang.foreign.Arena;
 import java.lang.foreign.FunctionDescriptor;
 import java.lang.foreign.Linker;
+import java.lang.foreign.MemorySegment;
 import java.lang.foreign.SymbolLookup;
 import java.lang.foreign.ValueLayout;
 import java.lang.invoke.MethodHandle;
@@ -26,12 +27,14 @@ final class BatchedSplineSpecializer {
     private static final String HEADER = "batched_spline_kernel.h";
     private static final String TARGET = "x86-64-v3";
     // The generated source includes the full graph and scratch schedule. The target is fixed.
-    private static final Map<String, MethodHandle> KERNELS = new ConcurrentHashMap<>();
+    private static final Map<String, Kernel> KERNELS = new ConcurrentHashMap<>();
+
+    record Kernel(MemorySegment entryPoint, MethodHandle fill) {}
 
     private BatchedSplineSpecializer() {
     }
 
-    static MethodHandle compile(Node[] executionOrder, int slotCount, int batchCount, Linker linker) {
+    static Kernel compile(Node[] executionOrder, int slotCount, int batchCount, Linker linker) {
         final String source = generateSource(executionOrder, slotCount, batchCount);
         return KERNELS.computeIfAbsent(source, code -> compileKernel(code, linker));
     }
@@ -176,7 +179,7 @@ final class BatchedSplineSpecializer {
         return String.format(Locale.ROOT, format, args);
     }
 
-    private static MethodHandle compileKernel(String source, Linker linker) {
+    private static Kernel compileKernel(String source, Linker linker) {
         try {
             final Path directory = Files.createTempDirectory("c2me-spline-kernel-");
             final Path header = directory.resolve(HEADER);
@@ -207,8 +210,9 @@ final class BatchedSplineSpecializer {
                 }
 
                 final SymbolLookup library = SymbolLookup.libraryLookup(output, Arena.global());
-                return linker.downcallHandle(library.findOrThrow("c2me_batched_spline_specialized"),
-                        FunctionDescriptor.ofVoid(ValueLayout.ADDRESS, ValueLayout.JAVA_INT, ValueLayout.ADDRESS));
+                final MemorySegment entryPoint = library.findOrThrow("c2me_batched_spline_specialized");
+                return new Kernel(entryPoint, linker.downcallHandle(entryPoint,
+                        FunctionDescriptor.ofVoid(ValueLayout.ADDRESS, ValueLayout.JAVA_INT, ValueLayout.ADDRESS)));
             } finally {
 //                Files.deleteIfExists(log);
 //                Files.deleteIfExists(input);

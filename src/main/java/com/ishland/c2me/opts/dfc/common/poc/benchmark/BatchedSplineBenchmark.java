@@ -1,8 +1,10 @@
 package com.ishland.c2me.opts.dfc.common.poc.benchmark;
 
 import com.ishland.c2me.opts.dfc.common.poc.BatchedSpline;
+import com.ishland.c2me.opts.dfc.mixin.accessor.SampleBufferAccessor;
 import net.minecraft.registry.Registry;
 import net.minecraft.registry.RegistryKeys;
+import net.minecraft.server.MinecraftServer;
 import net.minecraft.server.world.ServerWorld;
 import net.minecraft.util.function.ToFloatFunction;
 import net.minecraft.util.math.Interval;
@@ -13,18 +15,26 @@ import net.minecraft.world.gen.sampler.SampleBuffer;
 import org.apache.logging.log4j.LogManager;
 import org.apache.logging.log4j.Logger;
 
+import java.io.IOException;
+import java.lang.foreign.Arena;
+import java.lang.foreign.MemorySegment;
+import java.lang.foreign.ValueLayout;
+import java.lang.invoke.VarHandle;
+import java.nio.file.Files;
 import java.nio.file.Path;
 import java.util.ArrayList;
 import java.util.HashMap;
 import java.util.List;
 import java.util.Map;
 import java.util.SplittableRandom;
+import java.util.concurrent.ConcurrentHashMap;
 import java.util.function.Consumer;
 
 /** In-process spline comparison; each invocation fills one complete prefilled region. */
 public final class BatchedSplineBenchmark {
 
     private static final Logger LOGGER = LogManager.getLogger(BatchedSplineBenchmark.class);
+    private static final Map<MinecraftServer, ContinuousRun> CONTINUOUS_RUNS = new ConcurrentHashMap<>();
 
     private BatchedSplineBenchmark() {
     }
@@ -35,9 +45,14 @@ public final class BatchedSplineBenchmark {
         if (suite == null) return;
 
         final String prefix = BenchmarkRunner.PROPERTY_PREFIX;
-        final BenchmarkRunner.Config config = BenchmarkRunner.Config.fromSystemProperties();
         final long originSeed = Long.parseLong(System.getProperty(prefix + "seed", "42"));
         final String roots = System.getProperty(prefix + "roots", suite.defaultRoots);
+        if (Boolean.getBoolean(prefix + "continuous")) {
+            startContinuous(world, suite, roots.split(",", 2)[0].strip(), originSeed);
+            return;
+        }
+
+        final BenchmarkRunner.Config config = BenchmarkRunner.Config.fromSystemProperties();
         LOGGER.info("Running {} spline benchmarks: {}", suite.packName, roots);
         for (String root : roots.split(",", -1)) run(world, suite, root.strip(), originSeed, config);
     }
@@ -75,12 +90,111 @@ public final class BatchedSplineBenchmark {
             workload.setup(specialize);
             LOGGER.info("Prefilled region: {}", workload.region);
             return List.of(
-                    new BenchmarkRunner.Benchmark<>("vanilla", new SplineOperation(workload::fillVanilla, workload.output)),
-                    new BenchmarkRunner.Benchmark<>(variant, new SplineOperation(workload::fillBatched, workload.output)));
+                    new BenchmarkRunner.Benchmark<>("vanilla", workload.vanillaOperation()),
+                    new BenchmarkRunner.Benchmark<>(variant, workload.batchedOperation()));
         }, LOGGER);
         LOGGER.info("{}: vanilla/{} time ratio {}", root, variant,
                 results.getFirst().nanosPerOperation() / results.get(1).nanosPerOperation());
         return results;
+    }
+
+    private static void startContinuous(ServerWorld world, Suite suite, String root, long originSeed) {
+        final MinecraftServer server = world.getServer();
+        final boolean specialize = Boolean.getBoolean(BenchmarkRunner.PROPERTY_PREFIX + "specialize");
+        final Workload workload = new Workload(world, suite, root, originSeed);
+        workload.setup(specialize);
+        LOGGER.info("Prefilled region: {}", workload.region);
+        workload.batchedOperation().verify(workload.vanillaOperation().captureReference());
+
+        final String variant = specialize ? "specialized" : "batched";
+        final ContinuousRun run = new ContinuousRun(server, workload.batchedFill, variant, root);
+        if (CONTINUOUS_RUNS.putIfAbsent(server, run) != null) return;
+        try {
+            if (run.start()) return;
+        } catch (RuntimeException | Error cause) {
+            CONTINUOUS_RUNS.remove(server, run);
+            throw cause;
+        }
+        CONTINUOUS_RUNS.remove(server, run);
+    }
+
+    static void stopContinuous(MinecraftServer server) {
+        final ContinuousRun run = CONTINUOUS_RUNS.get(server);
+        if (run != null) run.stopAndWait();
+    }
+
+    private static final class ContinuousRun {
+        private static final VarHandle STOP = ValueLayout.JAVA_INT.varHandle();
+
+        private final MemorySegment stop = Arena.ofAuto().allocate(ValueLayout.JAVA_INT);
+        private final Thread worker;
+        private final Thread shutdownHook;
+
+        private ContinuousRun(MinecraftServer server, BatchedSpline.NativeFill fill, String variant, String root) {
+            shutdownHook = new Thread(this::stopAndWait, "C2ME Spline Profiling Shutdown");
+            worker = Thread.ofPlatform().daemon().name("C2ME Spline").unstarted(() -> run(server, fill, variant, root));
+        }
+
+        private synchronized boolean start() {
+            if ((int) STOP.getVolatile(stop, 0L) != 0) return false;
+            try {
+                Runtime.getRuntime().addShutdownHook(shutdownHook);
+            } catch (IllegalStateException shuttingDown) {
+                return false;
+            }
+            try {
+                worker.start();
+            } catch (RuntimeException | Error cause) {
+                removeShutdownHook();
+                throw cause;
+            }
+            return true;
+        }
+
+        private void run(MinecraftServer server, BatchedSpline.NativeFill fill, String variant, String root) {
+            try {
+                LOGGER.info("Continuous {} spline {} ready for profiling (PID {}, TID {})",
+                        variant, root, ProcessHandle.current().pid(), nativeThreadId());
+                final long completed = fill.runContinuously(stop);
+                LOGGER.info("Continuous {} spline {} stopped after {} fills", variant, root, completed);
+            } catch (RuntimeException | Error cause) {
+                LOGGER.error("Continuous {} spline {} failed", variant, root, cause);
+            } finally {
+                removeShutdownHook();
+                CONTINUOUS_RUNS.remove(server, this);
+            }
+        }
+
+        private void stopAndWait() {
+            synchronized (this) {
+                STOP.setVolatile(stop, 0L, 1);
+            }
+            boolean interrupted = false;
+            while (worker.isAlive()) {
+                try {
+                    worker.join();
+                } catch (InterruptedException ignored) {
+                    interrupted = true;
+                }
+            }
+            if (interrupted) Thread.currentThread().interrupt();
+        }
+
+        private void removeShutdownHook() {
+            try {
+                Runtime.getRuntime().removeShutdownHook(shutdownHook);
+            } catch (IllegalStateException shuttingDown) {
+                // The JVM already owns the hook during shutdown.
+            }
+        }
+
+        private static String nativeThreadId() {
+            try {
+                return Files.readSymbolicLink(Path.of("/proc/thread-self")).getFileName().toString();
+            } catch (IOException missingProcfs) {
+                return "unavailable";
+            }
+        }
     }
 
     private enum Suite {
@@ -96,7 +210,7 @@ public final class BatchedSplineBenchmark {
         }
     }
 
-    private record SplineOperation(Runnable fill, SampleBuffer output) implements BenchmarkRunner.Operation<float[]> {
+    private record SplineOperation(Runnable fill, MemorySegment output) implements BenchmarkRunner.Operation<float[]> {
         @Override
         public void run() {
             fill.run();
@@ -105,25 +219,22 @@ public final class BatchedSplineBenchmark {
         @Override
         public float[] captureReference() {
             run();
-            final float[] reference = new float[output.count()];
-            for (int i = 0; i < reference.length; i++) {
-                reference[i] = output.get(i);
-            }
-            return reference;
+            return output.toArray(ValueLayout.JAVA_FLOAT);
         }
 
         @Override
         public void verify(float[] reference) {
-            if (output.count() != reference.length) {
-                throw new IllegalStateException("Expected " + reference.length + " samples, got " + output.count());
+            final long count = output.byteSize() / Float.BYTES;
+            if (count != reference.length) {
+                throw new IllegalStateException("Expected " + reference.length + " samples, got " + count);
             }
-            // The variants share the output buffer. Seed each position with a value that would fail verification.
+            // Catch any sample the fill leaves untouched.
             for (int i = 0; i < reference.length; i++) {
-                output.set(i, Float.isNaN(reference[i]) ? 0.0F : Float.NaN);
+                output.setAtIndex(ValueLayout.JAVA_FLOAT, i, Float.isNaN(reference[i]) ? 0.0F : Float.NaN);
             }
             run();
             for (int i = 0; i < reference.length; i++) {
-                final float actual = output.get(i);
+                final float actual = output.getAtIndex(ValueLayout.JAVA_FLOAT, i);
                 if (Float.floatToIntBits(actual) != Float.floatToIntBits(reference[i])) {
                     throw new IllegalStateException("Sample " + i + ": expected " + reference[i] + ", got " + actual);
                 }
@@ -139,7 +250,7 @@ public final class BatchedSplineBenchmark {
         private SamplingRegion region;
         private SampleBuffer output;
         private ToFloatFunction<BatchInput> evaluator;
-        private Runnable batchedFill;
+        private BatchedSpline.NativeFill batchedFill;
         private final BatchInput input = new BatchInput();
 
         private Workload(ServerWorld world, Suite suite, String root, long originSeed) {
@@ -173,8 +284,18 @@ public final class BatchedSplineBenchmark {
             final Consumer<Coordinate> collectInput = coordinate -> compiledInputs.add(coordinate.values);
             final BatchedSpline batched = specialize ? BatchedSpline.specialized(spline, collectInput)
                     : new BatchedSpline(spline, collectInput);
-            batchedFill = batched.prepareFill(output, compiledInputs.toArray(float[][]::new));
+            batchedFill = batched.prepareNativeFill(output.count(), compiledInputs.toArray(float[][]::new));
 
+        }
+
+        private SplineOperation vanillaOperation() {
+            final float[] elements = ((SampleBufferAccessor) output).c2me$dfc$getElements();
+            return new SplineOperation(this::fillVanilla,
+                    MemorySegment.ofArray(elements).asSlice(0, (long) output.count() * Float.BYTES));
+        }
+
+        private SplineOperation batchedOperation() {
+            return new SplineOperation(this::fillBatched, batchedFill.output());
         }
 
         private void fillVanilla() {
