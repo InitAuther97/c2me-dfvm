@@ -165,7 +165,7 @@ final class BatchedSplineSpecializer {
                 final String row = hasChildren ? cFormat("buckets + %d", bucketRow++ * bucketStride) : "NULL";
                 evaluate = cFormat("evaluate_knots(%d, locations_%d, derivatives_%d, endpoints_%d, %s, %s, results, %s, groups, %s, %s, %d, %d)",
                         knots, id, id, id, inputAt(node), row, output,
-                        hasChildren, gatherPairs, hasChildren ? 0 : tableVectors(knots), hasChildren ? 0 : searchSteps(knots));
+                        hasChildren, gatherPairs, tableVectors(knots), hasChildren ? 0 : searchSteps(knots));
             }
             source.append(cFormat("                case %d: %s; break;\n", id, evaluate));
         }
