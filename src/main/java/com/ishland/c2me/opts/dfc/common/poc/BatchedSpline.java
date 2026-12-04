@@ -82,11 +82,10 @@ public final class BatchedSpline {
         final int rootId = builder.compile(Objects.requireNonNull(spline));
         final Node[] executionOrder = new Node[builder.compiledNodes.size()];
         final int slotCount = builder.schedule(rootId, executionOrder);
-        final int batchCapacity = batchCount * LANES;
         this.program = specialize
                 ? new SpecializedProgram(BatchedSplineSpecializer.compile(
-                        executionOrder, slotCount, batchCapacity, Native.LINKER))
-                : NativeProgram.create(executionOrder, slotCount, batchCapacity);
+                        executionOrder, slotCount, batchCount, Native.LINKER))
+                : NativeProgram.create(executionOrder, slotCount, batchCount);
         this.coordinateCount = builder.coordinateIndices.size();
     }
 
@@ -136,9 +135,14 @@ public final class BatchedSpline {
         return Math.multiplyExact(Math.ceilDiv(count, LANES), LANES);
     }
 
+    static int knotTableStride(int knotCount) {
+        // A NodeMulti gather at the last knot also reads the adjacent padding float.
+        return paddedCoordinateLength(knotCount + (knotCount > 2 * LANES ? 1 : 0));
+    }
+
     private void fill(int count, MemorySegment output, Workspace workspace) {
         if (count == 0) return;
-        program.fill(workspace.coordinates, count, workspace.output);
+        program.fill(workspace.coordinates, Math.ceilDiv(count, LANES), workspace.output);
         MemorySegment.copy(workspace.output, 0, output, 0, (long) count * Float.BYTES);
     }
 
@@ -171,14 +175,14 @@ public final class BatchedSpline {
                 float[] endpointValues, boolean hasChildren) {}
 
     private interface Program {
-        void fill(MemorySegment coordinates, int count, MemorySegment output);
+        void fill(MemorySegment coordinates, int groupCount, MemorySegment output);
     }
 
     private record SpecializedProgram(MethodHandle kernel) implements Program {
         @Override
-        public void fill(MemorySegment coordinates, int count, MemorySegment output) {
+        public void fill(MemorySegment coordinates, int groupCount, MemorySegment output) {
             try {
-                kernel.invokeExact(coordinates, count, output);
+                kernel.invokeExact(coordinates, groupCount, output);
             } catch (Throwable cause) {
                 throw new AssertionError("Native spline fill failed", cause);
             }
@@ -187,7 +191,7 @@ public final class BatchedSpline {
 
     /** Native descriptors and knot tables are shared by every fill of one compiled spline. */
     private record NativeProgram(MemorySegment nodes, MemorySegment tables, int nodeCount,
-                                 int bucketCount, int slotCount, int batchCapacity, long prepareMask) implements Program {
+                                 int bucketCount, int slotCount, int batchCount, long prepareMask) implements Program {
         // Six uint32_t fields in struct spline_node in batched_spline.c.
         private static final int COORDINATE = 0;
         private static final int KNOT_COUNT = 1;
@@ -197,12 +201,12 @@ public final class BatchedSpline {
         private static final int BUCKET_ROW = 5;
         private static final int NODE_FIELDS = 6;
 
-        private static NativeProgram create(Node[] executionOrder, int slotCount, int batchCapacity) {
+        private static NativeProgram create(Node[] executionOrder, int slotCount, int batchCount) {
             final Arena arena = Arena.ofAuto();
             final MemorySegment nodes = arena.allocate(ValueLayout.JAVA_INT, (long) executionOrder.length * NODE_FIELDS);
             int tableElements = 0;
             for (Node node : executionOrder) {
-                tableElements += 3 * paddedCoordinateLength(node.locations.length);
+                tableElements += 3 * knotTableStride(node.locations.length);
             }
             final MemorySegment tables = arena.allocate((long) tableElements * Float.BYTES, VECTOR_ALIGNMENT);
             int tableOffset = 0;
@@ -210,7 +214,7 @@ public final class BatchedSpline {
             long prepareMask = 0L;
             for (Node node : executionOrder) {
                 final int count = node.locations.length;
-                final int stride = paddedCoordinateLength(count);
+                final int stride = knotTableStride(count);
                 final int field = node.id * NODE_FIELDS;
                 nodes.setAtIndex(ValueLayout.JAVA_INT, field + COORDINATE, node.coordinate);
                 nodes.setAtIndex(ValueLayout.JAVA_INT, field + KNOT_COUNT, count);
@@ -232,15 +236,15 @@ public final class BatchedSpline {
                 tableOffset += 3 * stride;
             }
             return new NativeProgram(nodes.asReadOnly(), tables.asReadOnly(), executionOrder.length,
-                    bucketCount, slotCount, batchCapacity, prepareMask);
+                    bucketCount, slotCount, batchCount, prepareMask);
         }
 
         @Override
-        public void fill(MemorySegment coordinates, int count, MemorySegment output) {
+        public void fill(MemorySegment coordinates, int groupCount, MemorySegment output) {
             final MethodHandle fill = Native.Generic.FILL;
             try {
-                fill.invokeExact(nodes, tables, nodeCount, bucketCount, slotCount, batchCapacity, prepareMask,
-                        coordinates, count, output);
+                fill.invokeExact(nodes, tables, nodeCount, bucketCount, slotCount, batchCount, prepareMask,
+                        coordinates, groupCount, output);
             } catch (Throwable cause) {
                 throw new AssertionError("Native spline fill failed", cause);
             }

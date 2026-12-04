@@ -32,6 +32,11 @@ struct knot_interval {
     __m256i extrapolate;
 };
 
+struct knot_pair {
+    __m256 left;
+    __m256 right;
+};
+
 static inline size_t padded_count(size_t count) {
     return (count + LANES - 1) & ~(size_t)(LANES - 1);
 }
@@ -42,7 +47,7 @@ static inline unsigned search_steps(unsigned count) {
 
 static inline uint32_t float_bits(float value) {
     uint32_t bits;
-    memcpy(&bits, &value, sizeof(bits));
+    __builtin_memcpy_inline(&bits, &value, sizeof(bits));
     return bits;
 }
 
@@ -64,6 +69,26 @@ INLINE_KERNEL __m256 lookup(struct knot_table table, __m256i index, unsigned vec
                                _mm256_permutevar8x32_ps(table.high, index), _mm256_castsi256_ps(upper));
     }
     return _mm256_i32gather_ps(table.values, index, sizeof(float));
+}
+
+INLINE_KERNEL struct knot_pair lookup_pair(struct knot_table table, struct knot_interval selected,
+                                          unsigned vectors, bool gather_pairs) {
+    if (!gather_pairs) {
+        return (struct knot_pair) {lookup(table, selected.left, vectors), lookup(table, selected.right, vectors)};
+    }
+
+    // Arrange lanes as [0,1,4,5 | 2,3,6,7] so the shuffles restore sample order.
+    const __m256i reordered = _mm256_permute4x64_epi64(selected.left, _MM_SHUFFLE(3, 1, 2, 0));
+    const __m128i low_index = _mm256_castsi256_si128(reordered);
+    const __m128i high_index = _mm256_extracti128_si256(reordered, 1);
+    // AVX2 loads both float bit patterns at once. The index scale remains one float.
+    const long long *pairs = (const long long *)table.values;
+    const __m256 low = _mm256_castsi256_ps(_mm256_i32gather_epi64(pairs, low_index, sizeof(float)));
+    const __m256 high = _mm256_castsi256_ps(_mm256_i32gather_epi64(pairs, high_index, sizeof(float)));
+    return (struct knot_pair) {
+        _mm256_shuffle_ps(low, high, _MM_SHUFFLE(2, 0, 2, 0)),
+        _mm256_shuffle_ps(low, high, _MM_SHUFFLE(3, 1, 3, 1)),
+    };
 }
 
 INLINE_KERNEL void bisect(__m256 input, struct knot_table table, unsigned vectors, __m256i *left, __m256i *right) {
@@ -120,20 +145,21 @@ static inline __m256i request_endpoints(__m256i requests, __m256 endpoints, __m2
 }
 
 INLINE_KERNEL uint64_t prepare_knots(unsigned knot_count, const float *locations, const float *endpoints,
-                                    const float *coordinates, uint8_t *buckets, size_t count,
+                                    const float *coordinates, uint8_t *buckets, size_t groups,
                                     unsigned vectors, unsigned steps) {
     const struct knot_table location_table = load_table(locations, vectors);
     const struct knot_table endpoint_table = load_table(endpoints, vectors);
     const __m256 first = first_location(locations, knot_count);
     const __m256i last = _mm256_set1_epi32((int)knot_count - 1);
     __m256i requests = _mm256_setzero_si256();
-    for (size_t group = 0; group < count; group += LANES) {
-        const __m256 input = _mm256_loadu_ps(coordinates + group);
+    for (size_t group = 0; group < groups; ++group) {
+        const size_t offset = group * LANES;
+        const __m256 input = _mm256_loadu_ps(coordinates + offset);
         const __m256i left = find_left(input, location_table, last, vectors, steps);
         const __m256i below_first = _mm256_castps_si256(_mm256_cmp_ps(input, first, _CMP_LT_OQ));
         const __m256i bucket = _mm256_blendv_epi8(left, _mm256_set1_epi32(LEFT_EXTRAPOLATION), below_first);
         const __m128i packed = _mm_packus_epi32(_mm256_castsi256_si128(bucket), _mm256_extracti128_si256(bucket, 1));
-        _mm_storel_epi64((__m128i_u *)(buckets + group), _mm_packus_epi16(packed, packed));
+        _mm_storel_epi64((__m128i_u *)(buckets + offset), _mm_packus_epi16(packed, packed));
 
         const struct knot_interval selected = interval(left, below_first, last);
         const __m256 valid = _mm256_cmp_ps(input, input, _CMP_ORD_Q);
@@ -154,7 +180,7 @@ static inline __m256 resolve_endpoints(__m256 endpoints, const float *results, _
 
 INLINE_KERNEL void evaluate_knots(unsigned knot_count, const float *locations, const float *derivatives,
                                  const float *endpoints, const float *coordinates, const uint8_t *buckets,
-                                 const float *results, float *output, size_t count, bool has_children,
+                                 const float *results, float *output, size_t groups, bool has_children, bool gather_pairs,
                                  unsigned vectors, unsigned steps) {
     const struct knot_table location_table = load_table(locations, vectors);
     const struct knot_table derivative_table = load_table(derivatives, vectors);
@@ -163,12 +189,13 @@ INLINE_KERNEL void evaluate_knots(unsigned knot_count, const float *locations, c
     const __m256i last = _mm256_set1_epi32((int)knot_count - 1);
     const __m256i lanes = _mm256_setr_epi32(0, 1, 2, 3, 4, 5, 6, 7);
 
-    for (size_t group = 0; group < count; group += LANES) {
-        const __m256 input = _mm256_loadu_ps(coordinates + group);
+    for (size_t group = 0; group < groups; ++group) {
+        const size_t offset = group * LANES;
+        const __m256 input = _mm256_loadu_ps(coordinates + offset);
         __m256i left;
         __m256i below_first;
         if (has_children) {
-            const __m256i bucket = _mm256_cvtepu8_epi32(_mm_loadl_epi64((const __m128i_u *)(buckets + group)));
+            const __m256i bucket = _mm256_cvtepu8_epi32(_mm_loadl_epi64((const __m128i_u *)(buckets + offset)));
             const __m256i at_last = _mm256_cmpeq_epi32(bucket, last);
             below_first = _mm256_andnot_si256(at_last, _mm256_cmpeq_epi32(bucket, _mm256_set1_epi32(LEFT_EXTRAPOLATION)));
             left = _mm256_andnot_si256(below_first, bucket);
@@ -177,50 +204,51 @@ INLINE_KERNEL void evaluate_knots(unsigned knot_count, const float *locations, c
             below_first = _mm256_castps_si256(_mm256_cmp_ps(input, first, _CMP_LT_OQ));
         }
         const struct knot_interval selected = interval(left, below_first, last);
-        const __m256 x1 = lookup(location_table, left, vectors);
-        const __m256 x2 = lookup(location_table, selected.right, vectors);
-        const __m256 d1 = lookup(derivative_table, left, vectors);
-        const __m256 d2 = lookup(derivative_table, selected.right, vectors);
-        __m256 y1 = lookup(endpoint_table, left, vectors);
-        __m256 y2 = lookup(endpoint_table, selected.right, vectors);
+        const struct knot_pair x = lookup_pair(location_table, selected, vectors, gather_pairs);
+        const struct knot_pair d = lookup_pair(derivative_table, selected, vectors, gather_pairs);
+        struct knot_pair y = lookup_pair(endpoint_table, selected, vectors, gather_pairs);
         if (has_children) {
-            const __m256i positions = _mm256_add_epi32(lanes, _mm256_set1_epi32((int)group));
+            const __m256i positions = _mm256_add_epi32(lanes, _mm256_set1_epi32((int)offset));
             const __m256 valid = _mm256_cmp_ps(input, input, _CMP_ORD_Q);
-            y1 = resolve_endpoints(y1, results, positions, valid);
-            y2 = resolve_endpoints(y2, results, positions, valid);
+            // Preparation requests only the active endpoint of an extrapolated lane.
+            const __m256 valid_right = gather_pairs
+                    ? _mm256_andnot_ps(_mm256_castsi256_ps(selected.extrapolate), valid) : valid;
+            y.left = resolve_endpoints(y.left, results, positions, valid);
+            y.right = resolve_endpoints(y.right, results, positions, valid_right);
         }
 
-        const __m256 distance = _mm256_sub_ps(input, x1);
-        const __m256 width = _mm256_sub_ps(x2, x1);
+        const __m256 distance = _mm256_sub_ps(input, x.left);
+        const __m256 width = _mm256_sub_ps(x.right, x.left);
         const __m256 t = _mm256_div_ps(distance, width);
-        const __m256 delta = _mm256_sub_ps(y2, y1);
-        const __m256 a = _mm256_sub_ps(_mm256_mul_ps(d1, width), delta);
-        const __m256 b = _mm256_add_ps(_mm256_mul_ps(_mm256_xor_ps(d2, _mm256_set1_ps(-0.0f)), width), delta);
-        const __m256 linear = _mm256_add_ps(y1, _mm256_mul_ps(t, delta));
+        const __m256 delta = _mm256_sub_ps(y.right, y.left);
+        const __m256 a = _mm256_sub_ps(_mm256_mul_ps(d.left, width), delta);
+        const __m256 b = _mm256_add_ps(_mm256_mul_ps(_mm256_xor_ps(d.right, _mm256_set1_ps(-0.0f)), width), delta);
+        const __m256 linear = _mm256_add_ps(y.left, _mm256_mul_ps(t, delta));
         const __m256 correction = _mm256_mul_ps(_mm256_mul_ps(t, _mm256_sub_ps(_mm256_set1_ps(1.0f), t)),
                                                 _mm256_add_ps(a, _mm256_mul_ps(t, _mm256_sub_ps(b, a))));
-        const __m256 zero_derivative = _mm256_cmp_ps(d1, _mm256_setzero_ps(), _CMP_EQ_OQ);
-        const __m256 outside = _mm256_blendv_ps(_mm256_add_ps(y1, _mm256_mul_ps(d1, distance)), y1, zero_derivative);
+        const __m256 zero_derivative = _mm256_cmp_ps(d.left, _mm256_setzero_ps(), _CMP_EQ_OQ);
+        const __m256 outside = _mm256_blendv_ps(_mm256_add_ps(y.left, _mm256_mul_ps(d.left, distance)), y.left, zero_derivative);
         // The output slot can also hold a child result. Load both endpoints before writing it.
-        _mm256_storeu_ps(output + group, _mm256_blendv_ps(_mm256_add_ps(linear, correction), outside,
+        _mm256_storeu_ps(output + offset, _mm256_blendv_ps(_mm256_add_ps(linear, correction), outside,
                                                         _mm256_castsi256_ps(selected.extrapolate)));
     }
 }
 
 INLINE_KERNEL void evaluate_one_knot(bool has_children, float location, float derivative, float endpoint,
-                                    const float *coordinates, const float *results, float *output, size_t count) {
+                                    const float *coordinates, const float *results, float *output, size_t groups) {
     const float *child = NULL;
     if (has_children) {
         const unsigned slot = (float_bits(endpoint) >> RESULT_SLOT_SHIFT) & RESULT_SLOT_MASK;
         child = results + slot * RESULT_STRIDE;
     }
-    for (size_t group = 0; group < count; group += LANES) {
-        __m256 result = child ? _mm256_loadu_ps(child + group) : _mm256_set1_ps(endpoint);
+    for (size_t group = 0; group < groups; ++group) {
+        const size_t offset = group * LANES;
+        __m256 result = has_children ? _mm256_loadu_ps(child + offset) : _mm256_set1_ps(endpoint);
         if (derivative != 0.0f) {
-            const __m256 distance = _mm256_sub_ps(_mm256_loadu_ps(coordinates + group), _mm256_set1_ps(location));
+            const __m256 distance = _mm256_sub_ps(_mm256_loadu_ps(coordinates + offset), _mm256_set1_ps(location));
             result = _mm256_add_ps(result, _mm256_mul_ps(_mm256_set1_ps(derivative), distance));
         }
-        _mm256_storeu_ps(output + group, result);
+        _mm256_storeu_ps(output + offset, result);
     }
 }
 

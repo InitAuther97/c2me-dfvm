@@ -18,7 +18,7 @@ import java.util.Map;
 import java.util.concurrent.ConcurrentHashMap;
 
 import static com.ishland.c2me.opts.dfc.common.poc.BatchedSpline.LANES;
-import static com.ishland.c2me.opts.dfc.common.poc.BatchedSpline.paddedCoordinateLength;
+import static com.ishland.c2me.opts.dfc.common.poc.BatchedSpline.knotTableStride;
 
 /** Compiles and caches Linux x86-64-v3 kernels outside the fill path. */
 final class BatchedSplineSpecializer {
@@ -31,13 +31,14 @@ final class BatchedSplineSpecializer {
     private BatchedSplineSpecializer() {
     }
 
-    static MethodHandle compile(Node[] executionOrder, int slotCount, int batchCapacity, Linker linker) {
-        final String source = generateSource(executionOrder, slotCount, batchCapacity);
+    static MethodHandle compile(Node[] executionOrder, int slotCount, int batchCount, Linker linker) {
+        final String source = generateSource(executionOrder, slotCount, batchCount);
         return KERNELS.computeIfAbsent(source, code -> compileKernel(code, linker));
     }
 
-    private static String generateSource(Node[] executionOrder, int slotCount, int batchCapacity) {
+    private static String generateSource(Node[] executionOrder, int slotCount, int batchCount) {
         final StringBuilder source = new StringBuilder("#include \"" + HEADER + "\"\n\n");
+        final int bucketStride = batchCount * LANES;
         int bucketCount = 0;
         long prepareMask = 0L;
         for (Node node : executionOrder) {
@@ -54,21 +55,22 @@ final class BatchedSplineSpecializer {
         final long rootMask = 1L << (executionOrder.length - 1);
         source.append(cFormat("""
                 __attribute__((visibility("default")))
-                void c2me_batched_spline_specialized(const float *coordinates, uint32_t sample_count, float *output) {
-                    const size_t coordinate_stride = padded_count(sample_count);
+                void c2me_batched_spline_specialized(const float *coordinates, uint32_t group_count, float *output) {
+                    const size_t coordinate_stride = (size_t)group_count * LANES;
                 %s
                     _Alignas(32) float results[%d * RESULT_STRIDE];
-                    for (size_t base = 0; base < sample_count; base += %d) {
-                        const size_t remaining = sample_count - base;
-                        const size_t lanes = padded_count(remaining < %d ? remaining : %d);
+                    for (size_t base_group = 0; base_group < group_count; base_group += %d) {
+                        const size_t remaining = group_count - base_group;
+                        const size_t groups = remaining < %d ? remaining : %d;
+                        const size_t base = base_group * LANES;
                         uint64_t requested = %s;
                         uint64_t pending = requested & %s;
                         while (pending) {
                             const unsigned id = 63u - (unsigned)__builtin_clzll(pending);
                             switch (id) {
-                """, bucketCount == 0 ? "" : cFormat("    uint8_t buckets[%d];", bucketCount * batchCapacity),
-                slotCount, batchCapacity, batchCapacity, batchCapacity, cBits(rootMask), mask));
-        appendPrepareCases(source, executionOrder, batchCapacity);
+                """, bucketCount == 0 ? "" : cFormat("    uint8_t buckets[%d];", bucketCount * bucketStride),
+                slotCount, batchCount, batchCount, batchCount, cBits(rootMask), mask));
+        appendPrepareCases(source, executionOrder, bucketStride);
         source.append(cFormat("""
                                 default: __builtin_unreachable();
                                 }
@@ -79,7 +81,7 @@ final class BatchedSplineSpecializer {
                                 requested &= requested - 1;
                                 switch (id) {
                 """, mask));
-        appendEvaluateCases(source, executionOrder, batchCapacity);
+        appendEvaluateCases(source, executionOrder, bucketStride);
         source.append("""
                                 default: __builtin_unreachable();
                                 }
@@ -90,7 +92,7 @@ final class BatchedSplineSpecializer {
         return source.toString();
     }
 
-    private static void appendPrepareCases(StringBuilder source, Node[] executionOrder, int batchCapacity) {
+    private static void appendPrepareCases(StringBuilder source, Node[] executionOrder, int bucketStride) {
         int bucketRow = 0;
         for (Node node : executionOrder) {
             if (!node.hasChildren()) continue;
@@ -101,14 +103,14 @@ final class BatchedSplineSpecializer {
                 final int child = Float.floatToRawIntBits(node.endpointValues()[0]) & (Long.SIZE - 1);
                 request = cBits(1L << child);
             } else {
-                request = cFormat("prepare_knots(%d, locations_%d, endpoints_%d, %s, buckets + %d, lanes, %d, %d)",
-                        knots, id, id, inputAt(node), bucketRow++ * batchCapacity, tableVectors(knots), searchSteps(knots));
+                request = cFormat("prepare_knots(%d, locations_%d, endpoints_%d, %s, buckets + %d, groups, %d, %d)",
+                        knots, id, id, inputAt(node), bucketRow++ * bucketStride, tableVectors(knots), searchSteps(knots));
             }
             source.append(cFormat("                case %d: requested |= %s; break;\n", id, request));
         }
     }
 
-    private static void appendEvaluateCases(StringBuilder source, Node[] executionOrder, int batchCapacity) {
+    private static void appendEvaluateCases(StringBuilder source, Node[] executionOrder, int bucketStride) {
         int bucketRow = 0;
         for (Node node : executionOrder) {
             final int id = node.id();
@@ -117,21 +119,22 @@ final class BatchedSplineSpecializer {
                     : cFormat("results + %d * RESULT_STRIDE", node.resultSlot());
             final String evaluate;
             if (knots == 1) {
-                evaluate = cFormat("evaluate_one_knot(%s, locations_%d[0], derivatives_%d[0], endpoints_%d[0], %s, results, %s, lanes)",
+                evaluate = cFormat("evaluate_one_knot(%s, locations_%d[0], derivatives_%d[0], endpoints_%d[0], %s, results, %s, groups)",
                         node.hasChildren(), id, id, id, inputAt(node), output);
             } else {
                 final boolean hasChildren = node.hasChildren();
-                final String row = hasChildren ? cFormat("buckets + %d", bucketRow++ * batchCapacity) : "NULL";
-                evaluate = cFormat("evaluate_knots(%d, locations_%d, derivatives_%d, endpoints_%d, %s, %s, results, %s, lanes, %s, %d, %d)",
+                final boolean gatherPairs = knots > 2 * LANES;
+                final String row = hasChildren ? cFormat("buckets + %d", bucketRow++ * bucketStride) : "NULL";
+                evaluate = cFormat("evaluate_knots(%d, locations_%d, derivatives_%d, endpoints_%d, %s, %s, results, %s, groups, %s, %s, %d, %d)",
                         knots, id, id, id, inputAt(node), row, output,
-                        hasChildren, hasChildren ? 0 : tableVectors(knots), hasChildren ? 0 : searchSteps(knots));
+                        hasChildren, gatherPairs, hasChildren ? 0 : tableVectors(knots), hasChildren ? 0 : searchSteps(knots));
             }
             source.append(cFormat("                case %d: %s; break;\n", id, evaluate));
         }
     }
 
     private static void appendTable(StringBuilder source, String name, float[] values) {
-        source.append(cFormat("_Alignas(32) static const float %s[%d] = {\n", name, paddedCoordinateLength(values.length)));
+        source.append(cFormat("_Alignas(32) static const float %s[%d] = {\n", name, knotTableStride(values.length)));
         for (int i = 0; i < values.length; i++) {
             if (i % LANES == 0) source.append("    ");
             source.append(cFloat(values[i])).append(',');
