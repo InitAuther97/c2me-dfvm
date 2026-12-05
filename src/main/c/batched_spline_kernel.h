@@ -170,12 +170,77 @@ INLINE_KERNEL uint64_t prepare_knots(unsigned knot_count, const float *locations
     return (uint64_t)_mm_cvtsi128_si64(_mm_or_si128(halves, _mm_srli_si128(halves, 8)));
 }
 
+INLINE_KERNEL uint64_t prepare_two_knots(const float *locations, const float *endpoints,
+                                        const float *coordinates, size_t groups) {
+    const __m256 first = _mm256_set1_ps(locations[0]);
+    const __m256 last = _mm256_set1_ps(locations[1]);
+    const uint64_t left_child = isnan(endpoints[0]) ? UINT64_C(1) << (float_bits(endpoints[0]) & CHILD_ID_MASK) : 0;
+    const uint64_t right_child = isnan(endpoints[1]) ? UINT64_C(1) << (float_bits(endpoints[1]) & CHILD_ID_MASK) : 0;
+    __m256 need_left = _mm256_setzero_ps();
+    __m256 need_right = _mm256_setzero_ps();
+    for (size_t group = 0; group < groups; ++group) {
+        const __m256 input = _mm256_loadu_ps(coordinates + group * LANES);
+        // Ordered comparisons skip NaN padding. Interior lanes request both endpoints.
+        if (left_child) need_left = _mm256_or_ps(need_left, _mm256_cmp_ps(input, last, _CMP_LT_OQ));
+        if (right_child) need_right = _mm256_or_ps(need_right, _mm256_cmp_ps(input, first, _CMP_GE_OQ));
+    }
+    return (_mm256_movemask_ps(need_left) ? left_child : 0)
+           | (_mm256_movemask_ps(need_right) ? right_child : 0);
+}
+
 static inline __m256 resolve_endpoints(__m256 endpoints, const float *results, __m256i positions, __m256 valid) {
     const __m256 children = _mm256_and_ps(valid, _mm256_cmp_ps(endpoints, endpoints, _CMP_UNORD_Q));
     const __m256i slots = _mm256_and_si256(_mm256_srli_epi32(_mm256_castps_si256(endpoints), RESULT_SLOT_SHIFT),
                                            _mm256_set1_epi32(RESULT_SLOT_MASK));
     const __m256i indexes = _mm256_add_epi32(_mm256_mullo_epi32(slots, _mm256_set1_epi32(RESULT_STRIDE)), positions);
     return _mm256_mask_i32gather_ps(endpoints, results, indexes, children, sizeof(float));
+}
+
+INLINE_KERNEL __m256 interpolate(__m256 distance, __m256 width, struct knot_pair derivatives, struct knot_pair endpoints) {
+    const __m256 t = _mm256_div_ps(distance, width);
+    const __m256 delta = _mm256_sub_ps(endpoints.right, endpoints.left);
+    const __m256 a = _mm256_sub_ps(_mm256_mul_ps(derivatives.left, width), delta);
+    const __m256 b = _mm256_add_ps(_mm256_mul_ps(_mm256_xor_ps(derivatives.right, _mm256_set1_ps(-0.0f)), width), delta);
+    const __m256 linear = _mm256_add_ps(endpoints.left, _mm256_mul_ps(t, delta));
+    const __m256 correction = _mm256_mul_ps(_mm256_mul_ps(t, _mm256_sub_ps(_mm256_set1_ps(1.0f), t)),
+                                            _mm256_add_ps(a, _mm256_mul_ps(t, _mm256_sub_ps(b, a))));
+    return _mm256_add_ps(linear, correction);
+}
+
+INLINE_KERNEL __m256 extrapolate(__m256 distance, __m256 derivative, __m256 endpoint) {
+    const __m256 zero_derivative = _mm256_cmp_ps(derivative, _mm256_setzero_ps(), _CMP_EQ_OQ);
+    return _mm256_blendv_ps(_mm256_add_ps(endpoint, _mm256_mul_ps(derivative, distance)), endpoint, zero_derivative);
+}
+
+INLINE_KERNEL __m256 resolve_two_knot_endpoint(float endpoint, const float *results, size_t offset, __m256 needed) {
+    if (isnan(endpoint)) {
+        const unsigned slot = (float_bits(endpoint) >> RESULT_SLOT_SHIFT) & RESULT_SLOT_MASK;
+        return _mm256_maskload_ps(results + slot * RESULT_STRIDE + offset, _mm256_castps_si256(needed));
+    }
+    return _mm256_set1_ps(endpoint);
+}
+
+INLINE_KERNEL void evaluate_two_knots(const float *locations, const float *derivatives, const float *endpoints,
+                                     const float *coordinates, const float *results, float *output, size_t groups) {
+    const __m256 first = _mm256_set1_ps(locations[0]);
+    const __m256 last = _mm256_set1_ps(locations[1]);
+    const __m256 width = _mm256_sub_ps(last, first);
+    const struct knot_pair d = {_mm256_set1_ps(derivatives[0]), _mm256_set1_ps(derivatives[1])};
+    for (size_t group = 0; group < groups; ++group) {
+        const size_t offset = group * LANES;
+        const __m256 input = _mm256_loadu_ps(coordinates + offset);
+        const __m256 need_left = _mm256_cmp_ps(input, last, _CMP_LT_OQ);
+        const __m256 need_right = _mm256_cmp_ps(input, first, _CMP_GE_OQ);
+        // Read both endpoints before writing a result that can reuse a child's slot.
+        const struct knot_pair y = {resolve_two_knot_endpoint(endpoints[0], results, offset, need_left),
+                                    resolve_two_knot_endpoint(endpoints[1], results, offset, need_right)};
+        const __m256 distance = _mm256_sub_ps(input, first);
+        const __m256 inside = interpolate(distance, width, d, y);
+        const __m256 below = extrapolate(distance, d.left, y.left);
+        const __m256 above = extrapolate(_mm256_sub_ps(input, last), d.right, y.right);
+        const __m256 left = _mm256_blendv_ps(below, inside, need_right);
+        _mm256_storeu_ps(output + offset, _mm256_blendv_ps(above, left, need_left));
+    }
 }
 
 INLINE_KERNEL void evaluate_knots(unsigned knot_count, const float *locations, const float *derivatives,
@@ -219,17 +284,10 @@ INLINE_KERNEL void evaluate_knots(unsigned knot_count, const float *locations, c
 
         const __m256 distance = _mm256_sub_ps(input, x.left);
         const __m256 width = _mm256_sub_ps(x.right, x.left);
-        const __m256 t = _mm256_div_ps(distance, width);
-        const __m256 delta = _mm256_sub_ps(y.right, y.left);
-        const __m256 a = _mm256_sub_ps(_mm256_mul_ps(d.left, width), delta);
-        const __m256 b = _mm256_add_ps(_mm256_mul_ps(_mm256_xor_ps(d.right, _mm256_set1_ps(-0.0f)), width), delta);
-        const __m256 linear = _mm256_add_ps(y.left, _mm256_mul_ps(t, delta));
-        const __m256 correction = _mm256_mul_ps(_mm256_mul_ps(t, _mm256_sub_ps(_mm256_set1_ps(1.0f), t)),
-                                                _mm256_add_ps(a, _mm256_mul_ps(t, _mm256_sub_ps(b, a))));
-        const __m256 zero_derivative = _mm256_cmp_ps(d.left, _mm256_setzero_ps(), _CMP_EQ_OQ);
-        const __m256 outside = _mm256_blendv_ps(_mm256_add_ps(y.left, _mm256_mul_ps(d.left, distance)), y.left, zero_derivative);
+        const __m256 inside = interpolate(distance, width, d, y);
+        const __m256 outside = extrapolate(distance, d.left, y.left);
         // The output slot can also hold a child result. Load both endpoints before writing it.
-        _mm256_storeu_ps(output + offset, _mm256_blendv_ps(_mm256_add_ps(linear, correction), outside,
+        _mm256_storeu_ps(output + offset, _mm256_blendv_ps(inside, outside,
                                                         _mm256_castsi256_ps(selected.extrapolate)));
     }
 }

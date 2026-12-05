@@ -68,7 +68,7 @@ loom {
 			vmArg '-XX:CompileCommand=dontinline,com.ishland.c2me.opts.dfc.common.poc.benchmark.BatchedSplineBenchmark::runConfigured'
 			vmArg '-XX:CompileCommand=dontinline,com.ishland.c2me.opts.dfc.common.poc.benchmark.BatchedSplineBenchmark$Workload::fillVanilla'
 			vmArg '-XX:CompileCommand=dontinline,com.ishland.c2me.opts.dfc.common.poc.benchmark.BatchedSplineBenchmark$Workload::fillBatched'
-			vmArg '-Dc2me.dfc.benchmark.specialize=true'
+//			vmArg '-Dc2me.dfc.benchmark.specialize=true'
         }
     }
 }

@@ -85,7 +85,7 @@ final class BatchedSplineSpecializer {
             appendTable(source, "endpoints_" + node.id(), node.endpointValues());
             if (node.hasChildren()) {
                 prepareMask |= 1L << node.id();
-                if (node.locations().length > 1) bucketCount++;
+                if (node.locations().length > 2) bucketCount++;
             }
         }
 
@@ -140,6 +140,8 @@ final class BatchedSplineSpecializer {
             if (knots == 1) {
                 final int child = Float.floatToRawIntBits(node.endpointValues()[0]) & (Long.SIZE - 1);
                 request = cBits(1L << child);
+            } else if (knots == 2) {
+                request = cFormat("prepare_two_knots(locations_%d, endpoints_%d, %s, groups)", id, id, inputAt(node));
             } else {
                 request = cFormat("prepare_knots(%d, locations_%d, endpoints_%d, %s, buckets + %d, groups, %d, %d)",
                         knots, id, id, inputAt(node), bucketRow++ * bucketStride, tableVectors(knots), searchSteps(knots));
@@ -159,6 +161,9 @@ final class BatchedSplineSpecializer {
             if (knots == 1) {
                 evaluate = cFormat("evaluate_one_knot(%s, locations_%d[0], derivatives_%d[0], endpoints_%d[0], %s, results, %s, groups)",
                         node.hasChildren(), id, id, id, inputAt(node), output);
+            } else if (knots == 2 && node.hasChildren()) {
+                evaluate = cFormat("evaluate_two_knots(locations_%d, derivatives_%d, endpoints_%d, %s, results, %s, groups)",
+                        id, id, id, inputAt(node), output);
             } else {
                 final boolean hasChildren = node.hasChildren();
                 final boolean gatherPairs = knots > 2 * LANES;
