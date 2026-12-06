@@ -19,7 +19,9 @@ public enum RoundFPNode implements ValueOpNode, FPUnaryOp {
     FLOOR_D((byte) 0, false),
     CEIL_D((byte) 1, false),
     NEAREST_D((byte) 2, false),
-    TRUNCATE_D((byte) 3, false),;
+    TRUNCATE_D((byte) 3, false),
+    ROUND_JAVA_F((byte) 4, true),
+    ROUND_JAVA_D((byte) 4, false);
 
     byte roundingMode;
     boolean isFloat;
@@ -36,6 +38,7 @@ public enum RoundFPNode implements ValueOpNode, FPUnaryOp {
             case 1 -> (float) Math.ceil(input);
             case 2 -> (float) Math.rint(input);
             case 3 -> input < 0 ? (float) Math.ceil(input) : (float) Math.floor(input);
+            case 4 -> (float) Math.round(input);
             default -> throw new IllegalStateException("Unexpected value: " + roundingMode);
         };
     }
@@ -47,6 +50,7 @@ public enum RoundFPNode implements ValueOpNode, FPUnaryOp {
             case 1 -> Math.ceil(input);
             case 2 -> Math.rint(input);
             case 3 -> input < 0 ? Math.ceil(input) : Math.floor(input);
+            case 4 -> (double) Math.round(input);
             default -> throw new IllegalStateException("Unexpected value: " + roundingMode);
         };
     }
