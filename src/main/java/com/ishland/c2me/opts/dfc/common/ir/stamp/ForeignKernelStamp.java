@@ -5,7 +5,9 @@ import com.ishland.c2me.opts.dfc.common.ir.node.hir.kernel.KernelNode;
 import com.ishland.c2me.opts.dfc.common.ir.type.IrType;
 import com.ishland.flowsched.util.Assertions;
 
+import java.util.ArrayList;
 import java.util.Arrays;
+import java.util.Collections;
 import java.util.List;
 import java.util.Objects;
 
@@ -14,23 +16,24 @@ import java.util.Objects;
 /// Calls into it are emitted as calls into the foreign target, a
 /// native C function or a Java method.
 ///
-/// The runtime parameters are supplied by each call in the declared order;
-/// the constants are compile-time arguments baked into the descriptor (for
-/// example the xzScale, yScale and noise parameter table of a noise kernel).
-/// The foreign target receives the sources `[runtimeParameters...,
+/// `runtimeParameters` lists the types of the arguments supplied by each call.
+/// The constants are compile-time arguments baked into the descriptor, such as
+/// the xzScale, yScale and noise parameter table of a noise kernel.
+/// The foreign target receives the sources `[runtimeArguments...,
 /// constants...]` arranged by `argumentPermutation`: `argumentPermutation[j]`
 /// is the source feeding the foreign function's parameter `j`.
 public record ForeignKernelStamp(
         Kind kind,
         String target,
-        List<Parameter> runtimeParameters,
-        List<Constant> constants,
+        List<IrType> runtimeParameters,
+        List<Object> constants,
         int[] argumentPermutation
 ) {
 
     public ForeignKernelStamp {
         runtimeParameters = List.copyOf(runtimeParameters);
-        constants = List.copyOf(constants);
+        // A Java target may receive null as a constant argument.
+        constants = Collections.unmodifiableList(new ArrayList<>(constants));
         argumentPermutation = argumentPermutation.clone();
         final int sources = runtimeParameters.size() + constants.size();
         for (final int source : argumentPermutation) {
@@ -40,7 +43,7 @@ public record ForeignKernelStamp(
     }
 
     /// A foreign kernel whose argument permutation is the identity.
-    public ForeignKernelStamp(Kind kind, String target, List<Parameter> runtimeParameters, List<Constant> constants) {
+    public ForeignKernelStamp(Kind kind, String target, List<IrType> runtimeParameters, List<Object> constants) {
         this(kind, target, runtimeParameters, constants,
                 identity(runtimeParameters.size() + constants.size()));
     }
@@ -51,14 +54,6 @@ public record ForeignKernelStamp(
             permutation[i] = i;
         }
         return permutation;
-    }
-
-    /// A runtime parameter supplied by each call.
-    public record Parameter(String name, IrType type) {
-    }
-
-    /// A compile-time constant argument baked into the descriptor.
-    public record Constant(String name, Object value) {
     }
 
     public enum Kind {
