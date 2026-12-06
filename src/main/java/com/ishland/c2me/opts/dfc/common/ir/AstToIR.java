@@ -4,6 +4,8 @@ package com.ishland.c2me.opts.dfc.common.ir;
 import com.ishland.c2me.opts.dfc.common.ir.graph.IrGraph;
 import com.ishland.c2me.opts.dfc.common.ir.node.IrNode;
 import com.ishland.c2me.opts.dfc.common.ir.node.hir.kernel.FindFirstNode;
+import com.ishland.c2me.opts.dfc.common.ir.node.hir.kernel.ISTable;
+import com.ishland.c2me.opts.dfc.common.ir.node.hir.kernel.IntervalSelectNode;
 import com.ishland.c2me.opts.dfc.common.ir.node.hir.kernel.KernelArgumentNode;
 import com.ishland.c2me.opts.dfc.common.ir.node.hir.kernel.KernelRootNode;
 import com.ishland.c2me.opts.dfc.common.ir.node.hir.kernel.KernelNode;
@@ -34,6 +36,7 @@ import com.ishland.c2me.opts.dfc.common.ir.node.mir.value.operator.RoundFPNode;
 import com.ishland.c2me.opts.dfc.common.ir.node.mir.value.operator.SubFPNode;
 import com.ishland.c2me.opts.dfc.common.ir.node.mir.value.operator.SubINode;
 import com.ishland.c2me.opts.dfc.common.ir.node.mir.value.operator.cond.SelectNode;
+import it.unimi.dsi.fastutil.floats.FloatList;
 import net.minecraft.util.math.Direction;
 import net.minecraft.world.gen.densityfunction.BinaryOperationDensityFunction;
 import net.minecraft.world.gen.densityfunction.CacheDensityFunction;
@@ -43,8 +46,10 @@ import net.minecraft.world.gen.densityfunction.DensityFunction;
 import net.minecraft.world.gen.densityfunction.DensityFunctionTypes;
 import net.minecraft.world.gen.densityfunction.FindTopSurfaceDensityFunction;
 import net.minecraft.world.gen.densityfunction.GradientDensityFunction;
+import net.minecraft.world.gen.densityfunction.IntervalSelectDensityFunction;
 import net.minecraft.world.gen.densityfunction.InterpolatedDensityFunction;
 import net.minecraft.world.gen.densityfunction.LerpDensityFunction;
+import net.minecraft.world.gen.densityfunction.RangeChoiceDensityFunction;
 import net.minecraft.world.gen.densityfunction.SliceDensityFunction;
 import net.minecraft.world.gen.densityfunction.UnaryOperationDensityFunction;
 
@@ -53,8 +58,7 @@ import java.util.Map;
 
 /// Lowers a vanilla {@link DensityFunction} tree into our IR.
 ///
-/// Value types map to ordinary IR operations, and borders have no dedicated
-/// node types: a split is marked solely by a {@link KernelInvokeNode}, which
+/// Value types map to ordinary IR operations. A {@link KernelInvokeNode}
 /// samples the callee at one explicit work item — a degenerate volume whose
 /// origin is the mapped coordinate, derived from the enclosing kernel's
 /// arguments. A slice is a single invocation with one substituted
@@ -63,6 +67,9 @@ import java.util.Map;
 /// lerp3. The invocation lowering batches invokes of the same callee into one
 /// volume fill with per-lane loads; bit-exactness with vanilla's bulk fill
 /// accumulation is intentionally dropped for interpolation.
+///
+/// An {@link IntervalSelectNode} dispatches to branch kernels through an
+/// {@link ISTable}. Each branch uses the same symbolic volume as the caller.
 ///
 /// Every generated kernel declares the nine sampling region fields of
 /// {@link net.minecraft.util.math.noise.SamplingRegion} as i32
@@ -194,6 +201,10 @@ public class AstToIR {
                     mapClamp(clamp, mapped, coordinates);
             case GradientDensityFunction gradient ->
                     mapGradient(gradient, coordinates);
+            case IntervalSelectDensityFunction intervalSelect ->
+                    mapIntervalSelect(intervalSelect, mapped, coordinates);
+            case RangeChoiceDensityFunction rangeChoice ->
+                    mapRangeChoice(rangeChoice, mapped, coordinates);
             case CacheDensityFunction cache ->
                     mapFunction(cache.input(), mapped, coordinates);
             case LerpDensityFunction lerp ->
@@ -222,6 +233,37 @@ public class AstToIR {
             case MIN -> addNode(MinFPNode.MIN_F, left, right);
             case MAX -> addNode(MaxFPNode.MAX_F, left, right);
         };
+    }
+
+    private int mapIntervalSelect(IntervalSelectDensityFunction function, Map<DensityFunction, Integer> mapped, Coordinates coordinates) {
+        final int selector = mapFunction(function.input(), mapped, coordinates);
+        final int table = graph.addNode(new ISTable(function.thresholds()));
+        for (DensityFunction branch : function.functions()) {
+            final int callee = buildKernel(branch, coordinates.volume());
+            graph.getMemory().appendEdge(callee, table);
+        }
+        return addIntervalSelect(IntervalSelectNode.INTERVAL_SELECT, selector, table);
+    }
+
+    private int mapRangeChoice(RangeChoiceDensityFunction function, Map<DensityFunction, Integer> mapped, Coordinates coordinates) {
+        final int selector = mapFunction(function.input(), mapped, coordinates);
+        final float min = function.minInclusive();
+        final float max = function.maxExclusive();
+        // Equal thresholds leave the middle branch unreachable for an empty range.
+        final FloatList thresholds = min < max ? FloatList.of(min, max) : FloatList.of(0.0F, 0.0F);
+        final int table = graph.addNode(new ISTable(thresholds));
+        final int outside = buildKernel(function.whenOutOfRange(), coordinates.volume());
+        final int inside = buildKernel(function.whenInRange(), coordinates.volume());
+        graph.getMemory().appendEdge(outside, table);
+        graph.getMemory().appendEdge(inside, table);
+        graph.getMemory().appendEdge(outside, table);
+        return addIntervalSelect(IntervalSelectNode.RANGE_CHOICE, selector, table);
+    }
+
+    private int addIntervalSelect(IntervalSelectNode operation, int selector, int table) {
+        final int select = addNode(operation, selector);
+        graph.getMemory().appendEdge(table, select);
+        return select;
     }
 
     private int mapUnary(UnaryOperationDensityFunction unary, Map<DensityFunction, Integer> mapped, Coordinates coordinates) {

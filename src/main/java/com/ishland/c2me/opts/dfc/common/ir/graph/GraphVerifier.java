@@ -9,6 +9,8 @@ import com.ishland.c2me.opts.dfc.common.ir.node.hir.CacheNode;
 import com.ishland.c2me.opts.dfc.common.ir.node.hir.group.GroupNode;
 import com.ishland.c2me.opts.dfc.common.ir.node.hir.volume.DensityVolumeNode;
 import com.ishland.c2me.opts.dfc.common.ir.node.hir.volume.VolumeNode;
+import com.ishland.c2me.opts.dfc.common.ir.node.hir.kernel.ISTable;
+import com.ishland.c2me.opts.dfc.common.ir.node.hir.kernel.IntervalSelectNode;
 import com.ishland.c2me.opts.dfc.common.ir.node.hir.kernel.KernelArgumentNode;
 import com.ishland.c2me.opts.dfc.common.ir.node.hir.kernel.KernelRootNode;
 import com.ishland.c2me.opts.dfc.common.ir.node.hir.kernel.KernelNode;
@@ -275,6 +277,10 @@ public final class GraphVerifier {
                         "CacheNode %d must consume exactly one input value", id);
                 check(graph.getMemory().getOperands(id).isEmpty() && graph.getMemory().getUsages(id).isEmpty(),
                         "CacheNode %d is a value passthrough and must not have memory edges", id);
+            } else if (node instanceof IntervalSelectNode selection) {
+                verifyIntervalSelect(graph, id, selection);
+            } else if (node instanceof ISTable table) {
+                verifyIntervalTable(graph, id, table);
             }
             if (node instanceof KernelArgumentNode) {
                 final int owner = kernelOwner(graph, id);
@@ -315,6 +321,31 @@ public final class GraphVerifier {
         check(roots == (descriptor.isForeign() ? 0 : 1),
                 "KernelNode %d (%s) must own %d body roots, got %d",
                 id, descriptor.name(), descriptor.isForeign() ? 0 : 1, roots);
+    }
+
+    private static void verifyIntervalSelect(IrGraph graph, int id, IntervalSelectNode selection) {
+        check(graph.getValue().getOperands(id).size() == 1,
+                "IntervalSelectNode %d must consume exactly one selector value", id);
+        final IntList memory = graph.getMemory().getOperands(id);
+        check(memory.size() == 1 && graph.getNode(memory.getInt(0)) instanceof ISTable,
+                "IntervalSelectNode %d must consume exactly one ISTable as a memory operand", id);
+        if (selection == IntervalSelectNode.RANGE_CHOICE) {
+            final IntList branches = graph.getMemory().getOperands(memory.getInt(0));
+            check(branches.size() == 3 && branches.getInt(0) == branches.getInt(2),
+                    "Range choice %d must have three branch slots with the same kernel at both ends", id);
+        }
+    }
+
+    private static void verifyIntervalTable(IrGraph graph, int id, ISTable table) {
+        check(graph.getValue().getOperands(id).isEmpty() && graph.getValue().getUsages(id).isEmpty(),
+                "ISTable %d must not have value edges", id);
+        final IntList branches = graph.getMemory().getOperands(id);
+        check(branches.size() == table.thresholds().size() + 1,
+                "ISTable %d needs one kernel per threshold and a fallback", id);
+        for (int branch : branches) {
+            check(graph.getNode(branch) instanceof KernelNode,
+                    "ISTable %d branch %d must be a KernelNode", id, branch);
+        }
     }
 
     /// Every symbolic domain traces through transformations to a distinct group.
@@ -377,6 +408,13 @@ public final class GraphVerifier {
                 check(kernelOwner(graph, id) == owner,
                         "Kernel body root %d uses argument %d owned by a different kernel", root, id);
                 continue;
+            }
+            if (node instanceof ISTable) {
+                final int callerVolume = IrNode.memory(graph, owner, 1);
+                for (int branch : graph.getMemory().getOperands(id)) {
+                    check(IrNode.memory(graph, branch, 1) == callerVolume,
+                            "ISTable %d branch %d must use the volume of caller kernel %d", id, branch, owner);
+                }
             }
             stack.addAll(graph.getValue().getOperands(id));
             stack.addAll(graph.getMemory().getOperands(id));
