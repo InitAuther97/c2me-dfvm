@@ -33,7 +33,7 @@ public record ForeignKernelStamp(
     public ForeignKernelStamp {
         runtimeParameters = List.copyOf(runtimeParameters);
         // A Java target may receive null as a constant argument.
-        constants = Collections.unmodifiableList(new ArrayList<>(constants));
+        constants = List.copyOf(constants);
         argumentPermutation = argumentPermutation.clone();
         final int sources = runtimeParameters.size() + constants.size();
         for (final int source : argumentPermutation) {
@@ -67,12 +67,17 @@ public record ForeignKernelStamp(
     // identity; compare it structurally so equivalent metadata deduplicates.
     @Override
     public boolean equals(Object o) {
-        return o instanceof ForeignKernelStamp other
-                && kind == other.kind
-                && Objects.equals(target, other.target)
-                && runtimeParameters.equals(other.runtimeParameters)
-                && constants.equals(other.constants)
-                && Arrays.equals(argumentPermutation, other.argumentPermutation);
+        return o instanceof ForeignKernelStamp(
+                Kind kind1,
+                String target1,
+                List<IrType> parameters,
+                List<Object> constants1,
+                int[] permutation)
+                && Objects.equals(kind, kind1)
+                && Objects.equals(target, target1)
+                && Objects.equals(runtimeParameters, parameters)
+                && Objects.equals(constants, constants1)
+                && Arrays.equals(argumentPermutation, permutation);
     }
 
     @Override
