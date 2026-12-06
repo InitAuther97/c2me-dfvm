@@ -1,4 +1,4 @@
-/*
+
 package com.ishland.c2me.opts.dfc.common.ir;
 
 import com.ishland.c2me.opts.dfc.common.ir.graph.IrGraph;
@@ -183,7 +183,7 @@ public class AstToIR {
         }
         final int id = switch (function) {
             case DensityFunctionTypes.RegistryEntryHolder holder ->
-                    mapFunction(holder.method_1_13437().value(), mapped, coordinates);
+                    mapFunction(holder.function().value(), mapped, coordinates);
             case ConstantDensityFunction constant ->
                     addNode(new FloatConstantNode(constant.value()));
             case BinaryOperationDensityFunction binary ->
@@ -417,4 +417,3 @@ public class AstToIR {
         return id;
     }
 }
-*/
