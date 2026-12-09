@@ -18,17 +18,15 @@ import com.ishland.c2me.opts.dfc.common.ir.type.util.TypeUtil;
 /// `[alpha, start, end]` and the result is
 /// `start + alpha * (end - start)`.
 ///
-/// {@link #LERP_EXACT} additionally selects `end` exactly when
-/// `alpha == 1.0F`, matching the fast path of vanilla's
-/// `LerpDensityFunction` sampler. It is demoted to {@link #LERP} when alpha's
-/// type range excludes `1.0F`, or when
-/// {@link CompileFeature#UNSAFE_MATH} is enabled.
+/// {@link #LERP_EXACT} evaluates only `start` when `alpha == 0.0F` and only
+/// `end` when `alpha == 1.0F`, matching vanilla's single-point lerp sampler.
+/// It can use {@link #LERP} when the alpha range excludes both endpoints.
 public enum LerpNode implements HIRNode {
 
     LERP(false),
     LERP_EXACT(true);
 
-    /// Whether `alpha == 1.0F` selects the second value exactly.
+    /// Whether alpha zero and one select a single operand exactly.
     private final boolean exact;
 
     LerpNode(boolean exact) {
@@ -41,8 +39,8 @@ public enum LerpNode implements HIRNode {
 
     @Override
     public void lowerToMid(IrGraph graph, int id, Canonicalizer canonicalizer) {
-        // TODO: LERP expands into SubFPNode / MulFPNode / AddFPNode;
-        //       LERP_EXACT additionally guards alpha == 1.0F and selects end
+        // TODO: LERP_EXACT branches on alpha before evaluating either endpoint.
+        // The remaining path expands into SubFPNode / MulFPNode / AddFPNode.
     }
 
     @Override
@@ -52,10 +50,11 @@ public enum LerpNode implements HIRNode {
 
     @Override
     public IrType compute(IrGraph graph, int id, GraphContext ctx) {
-        final var alpha = (FloatType) TypeUtil.getValueType(graph, IrNode.data(graph, id, 0));
-        final var start = (FloatType) TypeUtil.getValueType(graph, IrNode.data(graph, id, 1));
-        final var end = (FloatType) TypeUtil.getValueType(graph, IrNode.data(graph, id, 2));
-        return FloatUtil.lerp(alpha, start, end);
+        final var alpha = TypeUtil.getValueType(graph, IrNode.data(graph, id, 0));
+        final var start = TypeUtil.getValueType(graph, IrNode.data(graph, id, 1));
+        final var end = TypeUtil.getValueType(graph, IrNode.data(graph, id, 2));
+        if (!alpha.isDetermined() || !start.isDetermined() || !end.isDetermined()) return FloatType.TOP;
+        return FloatUtil.lerp((FloatType) alpha, (FloatType) start, (FloatType) end);
     }
 
     @Override
@@ -69,8 +68,12 @@ public enum LerpNode implements HIRNode {
         if (!exact) {
             return false;
         }
-        if (!ctx.isFeatureEnabled(CompileFeature.UNSAFE_MATH)
-                && mayBeOne(TypeUtil.getValueType(graph, IrNode.data(graph, id, 0)))) {
+        final int alpha = IrNode.data(graph, id, 0);
+        if (graph.getNode(alpha) instanceof FloatConstantNode(float value) && (value == 0.0f || value == 1.0f)) {
+            IrNode.transferDownstream(graph.getValue(), id, value == 0.0f ? start : end, canonicalizer);
+            return true;
+        }
+        if (maySelectEndpoint(TypeUtil.getValueType(graph, alpha))) {
             return false;
         }
         graph.replaceNode(id, new NodeState(LERP, graph.get(id).type()));
@@ -104,12 +107,13 @@ public enum LerpNode implements HIRNode {
                 && Float.floatToRawIntBits(constant.constant()) == 0;
     }
 
-    /// Whether the alpha range cannot rule out `1.0F`.
-    private static boolean mayBeOne(IrType type) {
+    /// Whether the alpha range allows zero or one.
+    private static boolean maySelectEndpoint(IrType type) {
         if (!(type instanceof FloatType alpha) || !alpha.isDetermined()) {
             return true;
         }
-        return alpha.min() <= 1.0f && alpha.max() >= 1.0f;
+        return (alpha.min() <= 0.0f && alpha.max() >= 0.0f)
+                || (alpha.min() <= 1.0f && alpha.max() >= 1.0f);
     }
 
     @Override

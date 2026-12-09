@@ -10,26 +10,16 @@ import com.ishland.c2me.opts.dfc.common.ir.type.FormalType;
 import com.ishland.c2me.opts.dfc.common.ir.type.IrType;
 import com.ishland.c2me.opts.dfc.common.ir.type.util.TypeUtil;
 
-/// Invokes the kernel marked as callee by the memory edge from a
-/// {@link KernelNode}, passed as this node's first memory operand.
-/// The work item to sample is described by the {@link PackedVolumeNode}
-/// passed as its second memory operand — typically a degenerate volume whose
-/// origin is the mapped coordinate. The packed volume is lowering metadata
-/// only: the callee's per-work-item expression reads its own arguments and
-/// never the packed volume. The invocation exists only at HIR and yields the
-/// callee's value at that work item; the lowering batches invocations of the
-/// same callee into one volume fill and converts each to a load from the
-/// filled array. Its type is deduced from its callee during computation
-/// (FormalType.TOP until then).
+/// Invokes the {@link KernelNode} at memory operand 0 and yields its value.
 public enum KernelInvokeNode implements HIRNode {
 
+    /// Memory operand 1 is a {@link PackedVolumeNode} describing the work item.
+    /// Lowering can batch calls into fills and replace each call with a load.
     INVOKE;
 
     @Override
     public void lowerToMid(IrGraph graph, int id, Canonicalizer canonicalizer) {
-        // TODO: wire the PackedVolumeNode metadata into the invocation
-        //       lowering: fill the shared array for the sampled volume and
-        //       replace each invocation with a load from it
+        // TODO: lower volume invocations and batch compatible work items into fills.
     }
 
     @Override
@@ -50,7 +40,7 @@ public enum KernelInvokeNode implements HIRNode {
 
     @Override
     public boolean isEqual(IrNode that) {
-        return that instanceof KernelInvokeNode;
+        return that == this;
     }
 
     @Override

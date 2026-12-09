@@ -14,13 +14,13 @@ import com.ishland.c2me.opts.dfc.common.ir.type.util.TypeUtil;
 import com.ishland.flowsched.util.Assertions;
 
 public enum FPConvertNode implements ValueOpNode, FPCommonOp {
-    F2D, D2F, I2F, F2I;
+    F2D, D2F, I2F, F2I, I2D;
 
     @Override
     public IrType initialType() {
         return switch (this) {
-            case D2F -> DoubleType.TOP;
-            case F2D, I2F -> FloatType.TOP;
+            case F2D, I2D -> DoubleType.TOP;
+            case D2F, I2F -> FloatType.TOP;
             case F2I -> IntegerType.TOP;
         };
     }
@@ -44,6 +44,10 @@ public enum FPConvertNode implements ValueOpNode, FPCommonOp {
             case I2F -> {
                 final var t = (IntegerType) type;
                 yield FloatType.range((float) t.min(), (float) t.max());
+            }
+            case I2D -> {
+                final var t = (IntegerType) type;
+                yield DoubleType.range(t.min(), t.max());
             }
             case F2I -> {
                 final var t = (FloatType) type;

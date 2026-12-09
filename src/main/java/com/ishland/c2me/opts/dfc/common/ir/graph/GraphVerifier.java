@@ -12,8 +12,10 @@ import com.ishland.c2me.opts.dfc.common.ir.node.hir.volume.VolumeNode;
 import com.ishland.c2me.opts.dfc.common.ir.node.hir.kernel.ISTable;
 import com.ishland.c2me.opts.dfc.common.ir.node.hir.kernel.IntervalSelectNode;
 import com.ishland.c2me.opts.dfc.common.ir.node.hir.kernel.KernelArgumentNode;
+import com.ishland.c2me.opts.dfc.common.ir.node.hir.kernel.KernelInvokeNode;
 import com.ishland.c2me.opts.dfc.common.ir.node.hir.kernel.KernelRootNode;
 import com.ishland.c2me.opts.dfc.common.ir.node.hir.kernel.KernelNode;
+import com.ishland.c2me.opts.dfc.common.ir.node.hir.kernel.PackedVolumeNode;
 import com.ishland.c2me.opts.dfc.common.ir.node.mir.PathSelectionNode;
 import com.ishland.c2me.opts.dfc.common.ir.node.mir.ProxyNode;
 import com.ishland.c2me.opts.dfc.common.ir.node.mir.memory.MemOpNode;
@@ -33,6 +35,7 @@ import com.ishland.c2me.opts.dfc.common.ir.node.tree.RootNode;
 import com.ishland.c2me.opts.dfc.common.ir.node.tree.TreeIRNode;
 import com.ishland.c2me.opts.dfc.common.ir.phase.PhaseStage;
 import com.ishland.c2me.opts.dfc.common.ir.type.mir.BooleanType;
+import com.ishland.c2me.opts.dfc.common.ir.type.mir.DoubleType;
 import com.ishland.c2me.opts.dfc.common.ir.type.util.TypeUtil;
 import it.unimi.dsi.fastutil.ints.IntArrayList;
 import it.unimi.dsi.fastutil.ints.IntList;
@@ -281,6 +284,10 @@ public final class GraphVerifier {
                 verifyIntervalSelect(graph, id, selection);
             } else if (node instanceof ISTable table) {
                 verifyIntervalTable(graph, id, table);
+            } else if (node == KernelInvokeNode.INVOKE) {
+                verifyKernelInvocation(graph, id);
+            } else if (node instanceof PackedVolumeNode volume) {
+                verifyPackedVolume(graph, id, volume);
             }
             if (node instanceof KernelArgumentNode) {
                 final int owner = kernelOwner(graph, id);
@@ -321,6 +328,33 @@ public final class GraphVerifier {
         check(roots == (descriptor.isForeign() ? 0 : 1),
                 "KernelNode %d (%s) must own %d body roots, got %d",
                 id, descriptor.name(), descriptor.isForeign() ? 0 : 1, roots);
+    }
+
+    private static void verifyKernelInvocation(IrGraph graph, int id) {
+        final IntList memory = graph.getMemory().getOperands(id);
+        check(memory.size() == 2 && graph.getNode(memory.getInt(0)) instanceof KernelNode
+                        && graph.getNode(memory.getInt(1)) instanceof PackedVolumeNode,
+                "Kernel invocation %d must consume a callee and a packed volume", id);
+        check(graph.getValue().getOperands(id).isEmpty(),
+                "Kernel invocation %d must supply values through its packed volume", id);
+        if (graph.getNode(memory.getInt(1)) == PackedVolumeNode.WITH_SAMPLE_COORDINATES) {
+            final var stamp = ((KernelNode) graph.getNode(memory.getInt(0))).foreign();
+            check(stamp != null && stamp.runtimeParameters().size() == 3
+                            && stamp.runtimeParameters().stream().allMatch(DoubleType.class::isInstance),
+                    "Kernel invocation %d with explicit sample coordinates must target a foreign kernel accepting three f64 coordinates", id);
+        }
+    }
+
+    private static void verifyPackedVolume(IrGraph graph, int id, PackedVolumeNode volume) {
+        final IntList memory = graph.getMemory().getOperands(id);
+        final int valueCount = graph.getValue().getOperands(id).size();
+        if (volume == PackedVolumeNode.INSTANCE) {
+            check(memory.isEmpty() && valueCount == 9,
+                    "Packed block volume %d must consume nine fields", id);
+        } else {
+            check(memory.size() == 1 && graph.getNode(memory.getInt(0)) == PackedVolumeNode.INSTANCE && valueCount == 3,
+                    "Packed sample volume %d must consume a block volume and three coordinates", id);
+        }
     }
 
     private static void verifyIntervalSelect(IrGraph graph, int id, IntervalSelectNode selection) {

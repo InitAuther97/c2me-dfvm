@@ -4,7 +4,8 @@ import com.ishland.c2me.opts.dfc.common.ir.graph.IrGraph;
 import net.minecraft.util.math.Direction;
 
 /// Builds symbolic sampling domains while retaining their group dependency.
-/// Consecutive Slice/Interpolated transforms compose; FTP stays an identity boundary.
+/// Consecutive Slice/Interpolated transforms compose. Other transforms retain
+/// their own volume marker in the dependency chain.
 public final class VolumeUtil {
 
     private VolumeUtil() {
@@ -18,7 +19,7 @@ public final class VolumeUtil {
                     addVolume(graph, volume, fixedAxis(baseSIT(base), axis, coordinate));
             case SITransformationNode sit ->
                     addVolume(graph, baseOf(graph, volume), fixedAxis(sit, axis, coordinate));
-            case FTPTransformationNode ignored ->
+            case FTPTransformationNode _, TransposedVolumeNode _ ->
                     addVolume(graph, volume, fixedAxis(SITransformationNode.UNKNOWN, axis, coordinate));
             default -> throw new IllegalStateException("Not a volume node: " + graph.getNode(volume));
         };
@@ -33,20 +34,22 @@ public final class VolumeUtil {
                     addVolume(graph, volume, cellify(baseSIT(base), cellSizeXz, cellSizeY));
             case SITransformationNode sit ->
                     addVolume(graph, baseOf(graph, volume), cellify(sit, cellSizeXz, cellSizeY));
-            case FTPTransformationNode ignored ->
+            case FTPTransformationNode _, TransposedVolumeNode _ ->
                     addVolume(graph, volume, cellify(SITransformationNode.UNKNOWN, cellSizeXz, cellSizeY));
             default -> throw new IllegalStateException("Not a volume node: " + graph.getNode(volume));
         };
     }
 
     public static int findTopSurface(IrGraph graph, int volume) {
-        final int id = graph.addNode(FTPTransformationNode.INSTANCE);
-        graph.getMemory().appendEdge(volume, id);
-        return id;
+        return addVolume(graph, volume, FTPTransformationNode.INSTANCE);
     }
 
-    private static int addVolume(IrGraph graph, int base, SITransformationNode sit) {
-        final int id = graph.addNode(sit);
+    public static int transposeForShiftB(IrGraph graph, int volume) {
+        return addVolume(graph, volume, TransposedVolumeNode.Z_X_ZERO);
+    }
+
+    private static int addVolume(IrGraph graph, int base, VolumeNode transform) {
+        final int id = graph.addNode(transform);
         graph.getMemory().appendEdge(base, id);
         return id;
     }

@@ -24,11 +24,16 @@ import com.ishland.flowsched.util.Assertions;
 /// only consumed when kernel invocations are lowered.
 ///
 /// The descriptor's symbolic input domain is represented separately by a
-/// VolumeNode. Call sites currently record only the degenerate per-item volume.
+/// VolumeNode. Explicit sample coordinates can map each work item in a block
+/// volume to a point outside its regular integer grid.
 /// TODO: wire this metadata and the symbolic domain into invocation lowering.
 public enum PackedVolumeNode implements StampNode {
 
-    INSTANCE;
+    INSTANCE,
+
+    /// Memory operand 0 is the packed block volume. Value operands are the
+    /// three f64 coordinates at which the foreign kernel samples this work item.
+    WITH_SAMPLE_COORDINATES;
 
     @Override
     public void lowerToMid(IrGraph graph, int id, Canonicalizer canonicalizer) {
@@ -41,6 +46,9 @@ public enum PackedVolumeNode implements StampNode {
 
     @Override
     public IrType compute(IrGraph graph, int id, GraphContext ctx) {
+        if (this == WITH_SAMPLE_COORDINATES) {
+            return TypeUtil.getValueType(graph, IrNode.memory(graph, id, 0));
+        }
         final var operands = graph.getValue().getOperands(id);
         Assertions.assertTrue(operands.size() == 9, "packed volume must have exactly 9 operands");
         return StampType.create(new VolumeStamp(
@@ -63,7 +71,7 @@ public enum PackedVolumeNode implements StampNode {
 
     @Override
     public boolean isEqual(IrNode that) {
-        return that instanceof PackedVolumeNode;
+        return that == this;
     }
 
     @Override

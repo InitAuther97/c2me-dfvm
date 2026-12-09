@@ -48,6 +48,31 @@ public record ForeignKernelStamp(
                 identity(runtimeParameters.size() + constants.size()));
     }
 
+    record Template(
+            Kind kind,
+            List<IrType> runtimeParameters,
+            int constants,
+            int[] argumentPermutation
+    ) {
+        public Template(Kind kind, List<IrType> runtimeParameters, int constants) {
+            this(kind, runtimeParameters, constants, identity(runtimeParameters.size() + constants));
+        }
+
+        public ForeignKernelStamp build(String target, List<Object> constants) {
+            return new ForeignKernelStamp(kind, target, runtimeParameters, constants, argumentPermutation);
+        }
+    }
+
+    public ForeignKernelStamp withTarget(String target) {
+        return new ForeignKernelStamp(
+                kind,
+                target,
+                runtimeParameters,
+                constants,
+                argumentPermutation
+        );
+    }
+
     private static int[] identity(int size) {
         final int[] permutation = new int[size];
         for (int i = 0; i < size; i++) {

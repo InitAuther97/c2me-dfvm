@@ -36,8 +36,13 @@ import com.ishland.c2me.opts.dfc.common.ir.node.mir.value.operator.RoundFPNode;
 import com.ishland.c2me.opts.dfc.common.ir.node.mir.value.operator.SubFPNode;
 import com.ishland.c2me.opts.dfc.common.ir.node.mir.value.operator.SubINode;
 import com.ishland.c2me.opts.dfc.common.ir.node.mir.value.operator.cond.SelectNode;
+import com.ishland.c2me.opts.dfc.common.ir.stamp.ForeignKernelStamp;
+import com.ishland.c2me.opts.dfc.common.ir.stamp.NoiseKernelTemplates;
+import com.ishland.c2me.opts.dfc.common.ir.stamp.NoiseKernelTemplates.BlendedComponent;
+import com.ishland.c2me.opts.dfc.common.ir.type.mir.FloatType;
 import it.unimi.dsi.fastutil.floats.FloatList;
 import net.minecraft.util.math.Direction;
+import net.minecraft.util.math.noise.BlendedNoiseSampler;
 import net.minecraft.world.gen.densityfunction.BinaryOperationDensityFunction;
 import net.minecraft.world.gen.densityfunction.CacheDensityFunction;
 import net.minecraft.world.gen.densityfunction.ClampDensityFunction;
@@ -49,6 +54,8 @@ import net.minecraft.world.gen.densityfunction.GradientDensityFunction;
 import net.minecraft.world.gen.densityfunction.IntervalSelectDensityFunction;
 import net.minecraft.world.gen.densityfunction.InterpolatedDensityFunction;
 import net.minecraft.world.gen.densityfunction.LerpDensityFunction;
+import net.minecraft.world.gen.densityfunction.NoiseDensityFunction;
+import net.minecraft.world.gen.densityfunction.OffsetDensityFunction;
 import net.minecraft.world.gen.densityfunction.RangeChoiceDensityFunction;
 import net.minecraft.world.gen.densityfunction.SliceDensityFunction;
 import net.minecraft.world.gen.densityfunction.UnaryOperationDensityFunction;
@@ -90,10 +97,9 @@ import java.util.Map;
 /// positive; the scan forwards captured coordinates through the node's
 /// constant argument permutation. Shared density function instances are
 /// mapped once per kernel; sharing across a kernel boundary is intentionally
-/// not preserved because the work-item space differs. Coordinate-consuming
-/// types (noise, gradients, shifts, ...) are not supported yet only because
-/// no IR node exists for them; unsupported types throw
-/// {@link UnsupportedOperationException}.
+/// not preserved because the work-item space differs. The invocation volume
+/// can also carry the f64 coordinates supplied to a noise kernel.
+/// Unsupported forms throw {@link UnsupportedOperationException}.
 public class AstToIR {
 
     private static final String[] ARGUMENT_NAMES = {
@@ -102,14 +108,18 @@ public class AstToIR {
             "stepBlockX", "stepBlockY", "stepBlockZ"
     };
 
+    private static final int ARG_SIZE_X = 0;
+    private static final int ARG_SIZE_Z = 2;
     private static final int ARG_MIN_X = 3;
     private static final int ARG_MIN_Y = 4;
     private static final int ARG_MIN_Z = 5;
+    private static final int ARG_STEP_X = 6;
+    private static final int ARG_STEP_Z = 8;
 
     /// The work-item coordinate of the kernel being mapped: coordinate-
     /// consuming types read these nodes instead of assuming an argument
     /// layout, so kernels can declare custom formats.
-    private record Coordinates(int x, int y, int z, int volume) {
+    private record Coordinates(int x, int y, int z, int volume, int packedVolume) {
     }
 
     private record Kernel(int descriptor, int root) {
@@ -139,8 +149,9 @@ public class AstToIR {
         for (int i = 0; i < arguments.length; i++) {
             arguments[i] = addArgument(kernel, ARGUMENT_NAMES[i]);
         }
+        final int packedVolume = addNode(PackedVolumeNode.INSTANCE, arguments);
         final int value = mapFunction(function, new IdentityHashMap<>(),
-                new Coordinates(arguments[ARG_MIN_X], arguments[ARG_MIN_Y], arguments[ARG_MIN_Z], volume));
+                new Coordinates(arguments[ARG_MIN_X], arguments[ARG_MIN_Y], arguments[ARG_MIN_Z], volume, packedVolume));
         finishKernel(kernel, value);
         return kernel.descriptor();
     }
@@ -154,7 +165,8 @@ public class AstToIR {
         final int x = addArgument(kernel, "x");
         final int y = addArgument(kernel, "y");
         final int z = addArgument(kernel, "z");
-        final int value = mapFunction(function, new IdentityHashMap<>(), new Coordinates(x, y, z, volume));
+        final int packedVolume = packAt(x, y, z, addNode(new IntConstantNode(1)));
+        final int value = mapFunction(function, new IdentityHashMap<>(), new Coordinates(x, y, z, volume, packedVolume));
         final int predicate = addNode(TestFPNode.MIN_INCLUSIVE_MAX_INCLUSIVE,
                 addNode(FPConvertNode.F2D, value),
                 addNode(new DoubleConstantNode(Math.nextUp(0.0))),
@@ -201,6 +213,12 @@ public class AstToIR {
                     mapClamp(clamp, mapped, coordinates);
             case GradientDensityFunction gradient ->
                     mapGradient(gradient, coordinates);
+            case NoiseDensityFunction noise ->
+                    mapNoise(noise, mapped, coordinates);
+            case OffsetDensityFunction offset ->
+                    mapOffsetNoise(offset, coordinates);
+            case BlendedNoiseSampler blendedNoise ->
+                    mapBlendedNoise(blendedNoise, coordinates);
             case IntervalSelectDensityFunction intervalSelect ->
                     mapIntervalSelect(intervalSelect, mapped, coordinates);
             case RangeChoiceDensityFunction rangeChoice ->
@@ -233,6 +251,96 @@ public class AstToIR {
             case MIN -> addNode(MinFPNode.MIN_F, left, right);
             case MAX -> addNode(MaxFPNode.MAX_F, left, right);
         };
+    }
+
+    private int mapNoise(NoiseDensityFunction function, Map<DensityFunction, Integer> mapped, Coordinates coordinates) {
+        final DensityFunction zero = DensityFunctionTypes.zero();
+        final boolean shiftY = !function.shiftY().equals(zero);
+        if (!shiftY && function.shiftX().equals(zero) && function.shiftZ().equals(zero)) {
+            final var stamp = NoiseKernelTemplates.bindUnshiftedNoise(function.noise(), function.xzScale(), function.yScale());
+            return invokeNoise(stamp, coordinates.volume(), packNoiseCoordinates(coordinates.packedVolume()));
+        }
+
+        final int xzScale = addNode(new DoubleConstantNode(function.xzScale()));
+        final int yScale = addNode(new DoubleConstantNode(function.yScale()));
+        final int x = addNoiseShift(scaleNoiseCoordinate(coordinates.x(), xzScale),
+                mapFunction(function.shiftX(), mapped, coordinates));
+        final int scaledY = scaleNoiseCoordinate(coordinates.y(), yScale);
+        final int y = shiftY ? addNoiseShift(scaledY, mapFunction(function.shiftY(), mapped, coordinates)) : scaledY;
+        final int z = addNoiseShift(scaleNoiseCoordinate(coordinates.z(), xzScale),
+                mapFunction(function.shiftZ(), mapped, coordinates));
+        final int sampledVolume = packNoiseCoordinates(coordinates.packedVolume(), x, y, z);
+        return invokeNoise(NoiseKernelTemplates.bindShiftedNoise(function.noise()), coordinates.volume(), sampledVolume);
+    }
+
+    private int mapOffsetNoise(OffsetDensityFunction function, Coordinates coordinates) {
+        final var noise = function.offsetNoise();
+        final int volume = coordinates.volume();
+        final int packedVolume = coordinates.packedVolume();
+        final int sample = switch (function) {
+            case OffsetDensityFunction.Shift ignored -> invokeNoise(
+                    NoiseKernelTemplates.bindUnshiftedNoise(noise, 0.25, 0.25), volume, packNoiseCoordinates(packedVolume));
+            case OffsetDensityFunction.ShiftA ignored -> invokeNoise(
+                    NoiseKernelTemplates.bindUnshiftedNoise(noise, 0.25, 0.0), volume, packNoiseCoordinates(packedVolume));
+            case OffsetDensityFunction.ShiftB ignored -> invokeNoise(
+                    NoiseKernelTemplates.bindUnshiftedNoise(noise, 0.25, 0.25),
+                    VolumeUtil.transposeForShiftB(graph, volume), packNoiseCoordinates(packTransposedVolume(packedVolume)));
+            default -> throw new UnsupportedOperationException("Unsupported offset density function: " + function.getClass().getName());
+        };
+        return addNode(MulFPNode.MUL_F, sample, addNode(new FloatConstantNode(4.0f)));
+    }
+
+    private int packTransposedVolume(int packedVolume) {
+        final var fields = graph.getValue().getOperands(packedVolume);
+        final int one = addNode(new IntConstantNode(1));
+        final int zero = addNode(new IntConstantNode(0));
+        return addNode(PackedVolumeNode.INSTANCE,
+                fields.getInt(ARG_SIZE_Z), fields.getInt(ARG_SIZE_X), one,
+                fields.getInt(ARG_MIN_Z), fields.getInt(ARG_MIN_X), zero,
+                fields.getInt(ARG_STEP_Z), fields.getInt(ARG_STEP_X), one);
+    }
+
+    private int mapBlendedNoise(BlendedNoiseSampler function, Coordinates coordinates) {
+        final double xzScale = 684.412 * function.xzScale();
+        final double yScale = 684.412 * function.yScale();
+        final int volume = coordinates.volume();
+        final int packedVolume = packNoiseCoordinates(coordinates.packedVolume());
+        final int main = invokeNoise(NoiseKernelTemplates.bindBlendedComponent(function, BlendedComponent.MAIN,
+                xzScale / function.xzFactor(), yScale / function.yFactor()), volume, packedVolume);
+        final int alpha = clampFloat(addNode(AddFPNode.ADD_F, main, addNode(new FloatConstantNode(0.5f))), 0.0f, 1.0f);
+        final int min = invokeNoise(NoiseKernelTemplates.bindBlendedComponent(function, BlendedComponent.MIN_LIMIT,
+                xzScale, yScale), volume, packedVolume);
+        final int max = invokeNoise(NoiseKernelTemplates.bindBlendedComponent(function, BlendedComponent.MAX_LIMIT,
+                xzScale, yScale), volume, packedVolume);
+        return addNode(LerpNode.LERP_EXACT, alpha, min, max);
+    }
+
+    private int scaleNoiseCoordinate(int coordinate, int scale) {
+        return addNode(MulFPNode.MUL_D, addNode(FPConvertNode.I2D, coordinate), scale);
+    }
+
+    private int addNoiseShift(int scaledCoordinate, int shift) {
+        return addNode(AddFPNode.ADD_D, scaledCoordinate, addNode(FPConvertNode.F2D, shift));
+    }
+
+    private int packNoiseCoordinates(int packedVolume) {
+        final var fields = graph.getValue().getOperands(packedVolume);
+        return packNoiseCoordinates(packedVolume,
+                addNode(FPConvertNode.I2D, fields.getInt(ARG_MIN_X)),
+                addNode(FPConvertNode.I2D, fields.getInt(ARG_MIN_Y)),
+                addNode(FPConvertNode.I2D, fields.getInt(ARG_MIN_Z)));
+    }
+
+    private int packNoiseCoordinates(int packedVolume, int x, int y, int z) {
+        final int sampledVolume = addNode(PackedVolumeNode.WITH_SAMPLE_COORDINATES, x, y, z);
+        graph.getMemory().appendEdge(packedVolume, sampledVolume);
+        return sampledVolume;
+    }
+
+    private int invokeNoise(ForeignKernelStamp stamp, int volume, int packedVolume) {
+        final int callee = graph.addNode(new KernelNode(stamp.target(), FloatType.ALL, stamp));
+        graph.getMemory().appendEdge(volume, callee);
+        return invoke(callee, packedVolume);
     }
 
     private int mapIntervalSelect(IntervalSelectDensityFunction function, Map<DensityFunction, Integer> mapped, Coordinates coordinates) {
@@ -277,9 +385,12 @@ public class AstToIR {
     }
 
     private int mapClamp(ClampDensityFunction clamp, Map<DensityFunction, Integer> mapped, Coordinates coordinates) {
-        final int input = mapFunction(clamp.input(), mapped, coordinates);
-        final int min = addNode(new FloatConstantNode(clamp.min()));
-        final int max = addNode(new FloatConstantNode(clamp.max()));
+        return clampFloat(mapFunction(clamp.input(), mapped, coordinates), clamp.min(), clamp.max());
+    }
+
+    private int clampFloat(int input, float lowerBound, float upperBound) {
+        final int min = addNode(new FloatConstantNode(lowerBound));
+        final int max = addNode(new FloatConstantNode(upperBound));
         return addNode(MinFPNode.MIN_F, addNode(MaxFPNode.MAX_F, input, min), max);
     }
 
@@ -433,10 +544,17 @@ public class AstToIR {
     /// Samples the callee at one explicit work item: a degenerate volume whose
     /// minimum is the coordinate.
     private int invokeAt(int callee, int x, int y, int z, int one) {
-        final int packedVolume = addNode(PackedVolumeNode.INSTANCE,
+        return invoke(callee, packAt(x, y, z, one));
+    }
+
+    private int packAt(int x, int y, int z, int one) {
+        return addNode(PackedVolumeNode.INSTANCE,
                 one, one, one,
                 x, y, z,
                 one, one, one);
+    }
+
+    private int invoke(int callee, int packedVolume) {
         final int invoke = graph.addNode(KernelInvokeNode.INVOKE);
         graph.getMemory().appendEdge(callee, invoke);
         graph.getMemory().appendEdge(packedVolume, invoke);

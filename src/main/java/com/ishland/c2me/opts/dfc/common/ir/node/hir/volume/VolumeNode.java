@@ -6,5 +6,5 @@ import com.ishland.c2me.opts.dfc.common.ir.node.hir.MarkerHIRNode;
 /// transformation consumes another volume, eventually reaching that group.
 /// This metadata is distinct from a call site's runtime PackedVolumeNode.
 public sealed interface VolumeNode extends MarkerHIRNode
-        permits DensityVolumeNode, SITransformationNode, FTPTransformationNode {
+        permits DensityVolumeNode, SITransformationNode, FTPTransformationNode, TransposedVolumeNode {
 }
