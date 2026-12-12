@@ -4,12 +4,14 @@ import com.ishland.c2me.opts.dfc.common.ir.GraphContext;
 import com.ishland.c2me.opts.dfc.common.ir.graph.IrGraph;
 import com.ishland.c2me.opts.dfc.common.ir.node.hir.kernel.KernelArgumentNode;
 import com.ishland.c2me.opts.dfc.common.ir.node.hir.group.GroupNode;
-import com.ishland.c2me.opts.dfc.common.ir.node.hir.volume.DensityVolumeNode;
 import com.ishland.c2me.opts.dfc.common.ir.node.hir.kernel.KernelNode;
 import com.ishland.c2me.opts.dfc.common.ir.node.hir.kernel.KernelRootNode;
+import com.ishland.c2me.opts.dfc.common.ir.type.hir.VolumeType;
 import com.ishland.c2me.opts.dfc.common.ir.node.hir.value.LerpNode;
 import com.ishland.c2me.opts.dfc.common.ir.test.framework.Assert;
 import com.ishland.c2me.opts.dfc.common.ir.type.mir.FloatType;
+
+import java.util.List;
 
 /// Fixed expected bounds from vanilla Interval.lerp, tested through both HIR nodes.
 /// These cases exercise range inference, independently of sampling or optimization.
@@ -144,14 +146,14 @@ public class LerpTypeComputationTest {
         final GraphContext ctx = new GraphContext();
         final IrGraph graph = ctx.getIrGraph();
         final int group = graph.addNode(GroupNode.TAG);
-        final int volume = graph.addNode(DensityVolumeNode.UNKNOWN);
-        graph.getMemory().appendEdge(group, volume);
-        final int descriptor = graph.addNode(new KernelNode("lerpType"));
-        graph.getMemory().appendEdge(volume, descriptor);
+        final int descriptor = graph.addNode(new KernelNode("lerpType", KernelNode.launchParameterTypes(List.of(alpha, start, end)), 1));
+        graph.getMemory().appendEdge(group, descriptor);
+        final int volume = graph.addNode(new KernelArgumentNode(0, "volume", VolumeType.INSTANCE));
+        graph.getMemory().appendEdge(descriptor, volume);
         final int lerp = graph.addNode(node);
         final FloatType[] types = {alpha, start, end};
         for (int i = 0; i < types.length; i++) {
-            final int argument = graph.addNode(new KernelArgumentNode("arg" + i, types[i]));
+            final int argument = graph.addNode(new KernelArgumentNode(i + 1, "arg" + i, types[i]));
             graph.getMemory().appendEdge(descriptor, argument);
             graph.getValue().appendEdge(argument, lerp);
         }

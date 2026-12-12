@@ -9,10 +9,12 @@ import com.ishland.c2me.opts.dfc.common.ir.phase.scalar.Canonicalizer;
 import com.ishland.c2me.opts.dfc.common.ir.stamp.ForeignKernelStamp;
 import com.ishland.c2me.opts.dfc.common.ir.type.FormalType;
 import com.ishland.c2me.opts.dfc.common.ir.type.IrType;
+import com.ishland.c2me.opts.dfc.common.ir.type.hir.VolumeType;
 import com.ishland.c2me.opts.dfc.common.ir.type.util.TypeUtil;
 import org.jetbrains.annotations.Nullable;
 
-import java.util.Objects;
+import java.util.ArrayList;
+import java.util.List;
 
 /// The descriptor of a kernel: declares the kernel's name, the assumed
 /// return value type (FormalType.TOP by default) used as this node's initial
@@ -26,10 +28,10 @@ import java.util.Objects;
 /// memory edges from this descriptor purely as ownership markers. Invocations
 /// take a memory edge from it to mark their callee.
 ///
-/// Memory operands are [constantPool, volume]. The symbolic volume can be a
-/// base domain or a chain of transformations rooted in a GroupNode. Including
-/// that dependency in GVN prevents merging descriptors across distinct groups
-/// or sampling contexts; it is not an executable memory-state dependency.
+/// Memory operands are [constantPool, group]. The group scopes value numbering
+/// and cache sharing. The ordered parameter types describe call operands.
+/// Slot 0 is the packed launch volume. The first {@code uniformArgumentCount}
+/// slots are bound once per launch.
 ///
 /// A foreign kernel (non-null {@code foreign}) has no implementation in the
 /// graph: it owns no {@link KernelRootNode}, and its declared
@@ -39,15 +41,50 @@ import java.util.Objects;
 public record KernelNode(
         String name,
         IrType returnType,
-        @Nullable ForeignKernelStamp foreign
+        @Nullable ForeignKernelStamp foreign,
+        List<IrType> parameterTypes,
+        int uniformArgumentCount
 ) implements HIRNode {
 
+    public KernelNode {
+        parameterTypes = List.copyOf(parameterTypes);
+        if (uniformArgumentCount < 1 || uniformArgumentCount > parameterTypes.size()) {
+            throw new IllegalArgumentException("The uniform argument prefix must include the volume slot");
+        }
+        if (parameterTypes.getFirst() != VolumeType.INSTANCE || parameterTypes.lastIndexOf(VolumeType.INSTANCE) != 0) {
+            throw new IllegalArgumentException("A kernel signature must have exactly one volume parameter at slot 0");
+        }
+        if (foreign != null && !parameterTypes.equals(foreign.runtimeParameters())) {
+            throw new IllegalArgumentException("Foreign kernel signature must match its stamp");
+        }
+    }
+
+    public KernelNode(String name, List<IrType> parameterTypes, int uniformArgumentCount) {
+        this(name, FormalType.TOP, null, parameterTypes, uniformArgumentCount);
+    }
+
+    public KernelNode(String name, IrType returnType, ForeignKernelStamp foreign, int uniformArgumentCount) {
+        this(name, returnType, foreign, foreign.runtimeParameters(), uniformArgumentCount);
+    }
+
+    public KernelNode(String name, IrType returnType, ForeignKernelStamp foreign) {
+        this(name, returnType, foreign, 1);
+    }
+
     public KernelNode(String name, IrType returnType) {
-        this(name, returnType, null);
+        this(name, returnType, null, List.of(VolumeType.INSTANCE), 1);
     }
 
     public KernelNode(String name) {
-        this(name, FormalType.TOP, null);
+        this(name, FormalType.TOP);
+    }
+
+    /// Prepends the packed launch volume to the remaining parameter types.
+    public static List<IrType> launchParameterTypes(List<IrType> workItemTypes) {
+        final List<IrType> types = new ArrayList<>(workItemTypes.size() + 1);
+        types.add(VolumeType.INSTANCE);
+        types.addAll(workItemTypes);
+        return List.copyOf(types);
     }
 
     public boolean isForeign() {
@@ -98,10 +135,7 @@ public record KernelNode(
 
     @Override
     public boolean isEqual(IrNode that) {
-        return that instanceof KernelNode(String n, IrType t, ForeignKernelStamp f)
-                && Objects.equals(name, n)
-                && Objects.equals(returnType, t)
-                && Objects.equals(foreign, f);
+        return equals(that);
     }
 
     @Override

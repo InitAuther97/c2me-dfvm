@@ -5,11 +5,10 @@ import com.ishland.c2me.opts.dfc.common.ir.graph.GraphVerifier;
 import com.ishland.c2me.opts.dfc.common.ir.graph.IrGraph;
 import com.ishland.c2me.opts.dfc.common.ir.node.hir.kernel.KernelArgumentNode;
 import com.ishland.c2me.opts.dfc.common.ir.node.hir.group.GroupNode;
-import com.ishland.c2me.opts.dfc.common.ir.node.hir.volume.DensityVolumeNode;
 import com.ishland.c2me.opts.dfc.common.ir.node.hir.kernel.KernelInvokeNode;
 import com.ishland.c2me.opts.dfc.common.ir.node.hir.kernel.KernelNode;
-import com.ishland.c2me.opts.dfc.common.ir.node.hir.kernel.KernelRootNode;
 import com.ishland.c2me.opts.dfc.common.ir.node.hir.kernel.PackedVolumeNode;
+import com.ishland.c2me.opts.dfc.common.ir.node.hir.kernel.KernelRootNode;
 import com.ishland.c2me.opts.dfc.common.ir.node.mir.cfg.ReturnNode;
 import com.ishland.c2me.opts.dfc.common.ir.node.mir.memory.LoadNode;
 import com.ishland.c2me.opts.dfc.common.ir.node.mir.value.branch.PhiNode;
@@ -21,6 +20,7 @@ import com.ishland.c2me.opts.dfc.common.ir.phase.scalar.Canonicalizer;
 import com.ishland.c2me.opts.dfc.common.ir.phase.scalar.GVN;
 import com.ishland.c2me.opts.dfc.common.ir.stamp.ForeignKernelStamp;
 import com.ishland.c2me.opts.dfc.common.ir.test.framework.Assert;
+import com.ishland.c2me.opts.dfc.common.ir.type.hir.VolumeType;
 import com.ishland.c2me.opts.dfc.common.ir.type.mir.IntegerType;
 
 import java.util.List;
@@ -34,17 +34,20 @@ public class HirGraphTest {
 
     private static int descriptor(IrGraph graph, KernelNode node) {
         final int group = graph.addNode(GroupNode.TAG);
-        final int volume = graph.addNode(DensityVolumeNode.UNKNOWN);
-        graph.getMemory().appendEdge(group, volume);
         final int descriptor = graph.addNode(node);
-        graph.getMemory().appendEdge(volume, descriptor);
+        graph.getMemory().appendEdge(group, descriptor);
+        if (!node.isForeign()) {
+            final int volume = graph.addNode(new KernelArgumentNode(0, "volume", VolumeType.INSTANCE));
+            graph.getMemory().appendEdge(descriptor, volume);
+        }
         return descriptor;
     }
 
     private static Body body(GraphContext ctx, String name) {
         final IrGraph graph = ctx.getIrGraph();
-        final int descriptor = descriptor(graph, new KernelNode(name));
-        final int argument = graph.addNode(new KernelArgumentNode("x", IntegerType.range(1, 10)));
+        final var type = IntegerType.range(1, 10);
+        final int descriptor = descriptor(graph, new KernelNode(name, KernelNode.launchParameterTypes(List.of(type)), 1));
+        final int argument = graph.addNode(new KernelArgumentNode(1, "x", type));
         graph.getMemory().appendEdge(descriptor, argument);
         return new Body(descriptor, argument, root(ctx, descriptor, argument));
     }
@@ -59,19 +62,19 @@ public class HirGraphTest {
         return root;
     }
 
-    private static int volume(IrGraph graph, int coordinate) {
-        final int volume = graph.addNode(PackedVolumeNode.INSTANCE);
-        final int one = graph.addNode(new IntConstantNode(1));
-        for (int i = 0; i < 9; i++) {
-            graph.getValue().appendEdge(i == 3 ? coordinate : one, volume);
-        }
-        return volume;
-    }
-
-    private static int invoke(IrGraph graph, int callee, int volume) {
+    private static int invoke(IrGraph graph, int callee, int... arguments) {
         final int invoke = graph.addNode(KernelInvokeNode.INVOKE);
         graph.getMemory().appendEdge(callee, invoke);
-        graph.getMemory().appendEdge(volume, invoke);
+        final int volume = graph.addNode(PackedVolumeNode.PACK);
+        final int zero = graph.addNode(new IntConstantNode(0));
+        final int one = graph.addNode(new IntConstantNode(1));
+        for (int component : new int[]{zero, zero, zero, one, one, one, one, one, one}) {
+            graph.getValue().appendEdge(component, volume);
+        }
+        graph.getValue().appendEdge(volume, invoke);
+        for (int argument : arguments) {
+            graph.getValue().appendEdge(argument, invoke);
+        }
         return invoke;
     }
 
@@ -144,12 +147,12 @@ public class HirGraphTest {
         expectViolation(ctx, "owned by a different kernel");
     }
 
-    public void testPackedVolumeCannotCaptureAnotherKernelsArgument() {
+    public void testInvocationCannotCaptureAnotherKernelsArgument() {
         final GraphContext ctx = new GraphContext();
         final IrGraph graph = ctx.getIrGraph();
         final Body first = body(ctx, "first");
         final Body second = body(ctx, "second");
-        final int call = invoke(graph, second.descriptor(), volume(graph, second.argument()));
+        final int call = invoke(graph, second.descriptor(), second.argument());
         graph.getValue().replaceEdge(first.root(), first.argument(), call);
         expectViolation(ctx, "owned by a different kernel");
     }
@@ -212,10 +215,10 @@ public class HirGraphTest {
         final IrGraph graph = ctx.getIrGraph();
         body(ctx, "sample");
         final KernelNode foreign = new KernelNode("foreign", IntegerType.BOT,
-                new ForeignKernelStamp(ForeignKernelStamp.Kind.C_FUNCTION, "external", List.of(), List.of()));
+                new ForeignKernelStamp(ForeignKernelStamp.Kind.C_FUNCTION, "external", List.of(VolumeType.INSTANCE), List.of(), new int[0]));
         final int descriptor = descriptor(graph, foreign);
         GraphVerifier.verify(ctx, PhaseStage.HIR);
-        Assert.assertSame(IntegerType.BOT, foreign.compute(graph, descriptor, ctx), "Foreign type is declared");
+        Assert.assertSame(IntegerType.BOT, graph.getType(descriptor), "Foreign type is declared");
         root(ctx, descriptor, graph.addNode(new IntConstantNode(7)));
         expectViolation(ctx, "must own 0 body roots");
     }
@@ -228,9 +231,8 @@ public class HirGraphTest {
         final int middle = descriptor(graph, new KernelNode("middle"));
         final int leaf = descriptor(graph, new KernelNode("leaf"));
         final int seven = graph.addNode(new IntConstantNode(7));
-        final int packed = volume(graph, seven);
-        final int middleCall = invoke(graph, leaf, packed);
-        final int outerCall = invoke(graph, middle, packed);
+        final int middleCall = invoke(graph, leaf);
+        final int outerCall = invoke(graph, middle);
         root(ctx, outer, outerCall);
         root(ctx, middle, middleCall);
         root(ctx, leaf, seven);
@@ -247,7 +249,7 @@ public class HirGraphTest {
         final IrGraph graph = ctx.getIrGraph();
         final Body first = body(ctx, "first");
         final Body second = body(ctx, "second");
-        final int duplicate = graph.addNode(new KernelArgumentNode("x", IntegerType.range(1, 10)));
+        final int duplicate = graph.addNode(new KernelArgumentNode(1, "x", IntegerType.range(1, 10)));
         graph.getMemory().appendEdge(first.descriptor(), duplicate);
         final int result = graph.addNode(AddINode.ADD_I);
         graph.getValue().appendEdge(first.argument(), result);

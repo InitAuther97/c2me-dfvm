@@ -10,8 +10,9 @@ import com.ishland.c2me.opts.dfc.common.ir.GraphContext;
 /// A shape change is a border operation: evaluating at a work-item (x, y, z)
 /// requires evaluating the wrapped density function at another work-item
 /// (x', y', z'), which may collapse, or over a volume. Borders carry no
-/// dedicated nodes; they are marked by KernelInvokeNodes whose packed
-/// volumes describe the sampled work items. To schedule these optimally,
+/// dedicated body nodes. KernelInvokeNode value operands supply the uniform
+/// launch geometry and the mapped work item.
+/// To schedule these boundaries,
 /// invocations of the same callee are batched into one volume fill whose
 /// result is loaded on demand, eliminating redundant computation; since the
 /// graph is already split into per-work-item kernels when it is built, this
@@ -20,9 +21,9 @@ import com.ishland.c2me.opts.dfc.common.ir.GraphContext;
 /// Combining falls out of dead argument elimination instead of matching
 /// patterns: an invocation that ignores an incoming coordinate (e.g. a
 /// slice's fixed axis) leaves the corresponding kernel argument unused. The
-/// argument is removed from the callee's signature and from every caller's
-/// packed volume, and the removal cascades — an operand dropped from a
-/// packed volume may leave a caller argument unused, propagating further up
+/// argument is removed from the callee's signature and the corresponding
+/// value operand is removed at each call. This can leave a caller argument
+/// unused, propagating further up
 /// the call DAG until a fixpoint. Nested slices therefore compose without
 /// being matched: each slice's fixed axes kill its own incoming arguments,
 /// and the pass-through arguments die at the next boundary, leaving exactly
@@ -49,6 +50,6 @@ public class KernelSplitPhase extends HIRCanonicalizationPhase {
     public void run() {
         // TODO: batch kernel invocations into shared volume fills, then
         //       eliminate unused kernel arguments to a fixpoint, propagating
-        //       each elimination through the packed volumes to all callers
+        //       each elimination through invocation operands to all callers
     }
 }

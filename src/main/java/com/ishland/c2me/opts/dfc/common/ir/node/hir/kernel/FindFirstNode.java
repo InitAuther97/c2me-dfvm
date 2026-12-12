@@ -10,35 +10,33 @@ import com.ishland.c2me.opts.dfc.common.ir.type.IrType;
 import com.ishland.c2me.opts.dfc.common.ir.type.mir.IntegerType;
 import com.ishland.c2me.opts.dfc.common.ir.type.util.TypeUtil;
 
-import java.util.Arrays;
-
-/// Finds the first index of a strided scan for which a predicate kernel
-/// holds. The callee (a boolean-returning kernel) is marked by the memory
-/// edge from its {@link KernelNode}, passed as this node's first
-/// memory operand.
+/// Finds the first coordinate in a strided scan for which the predicate kernel
+/// at memory operand 0 returns true.
 ///
-/// Value operands: `[lowerBound, upperBound, step, captures...]`. The scan
-/// direction is determined solely by the sign of `step`: a positive `step`
-/// ascends from `lowerBound` toward `upperBound`, a negative `step` descends
-/// from `upperBound` toward `lowerBound`. The index advances by `step` while
-/// it remains within the bounds. The first index for which the predicate
-/// holds is returned, or the scan's end bound (`upperBound` when ascending,
-/// `lowerBound` when descending) when no index matches. When `step < 0` and
-/// `upperBound <= lowerBound` the scan is empty and `lowerBound` is returned
-/// without probing. `step` must be non-zero.
+/// Value operands are `[volume, step, cBottom, cTop, aOffset, bOffset, captures...]`.
+/// The uniform packed volume describes the two axes orthogonal to the scan
+/// axis, in X/Y/Z order. On the scan axis its origin, size, and stride are
+/// `(0, 0, 1)`. `aOffset` and `bOffset` are block offsets on the remaining axes
+/// in X/Y/Z order. They and `cTop` can vary by search line. `cBottom` is uniform,
+/// and `step` is a nonzero compile-time i32 constant.
 ///
-/// Each call to the predicate supplies the sources `[index, captures...]`
-/// permuted by the constant `argumentPermutation` table into the callee's
-/// declared argument slots: `permutation[j]` is the source feeding the
-/// callee's argument `j`, so the callee can preserve any argument layout
-/// (e.g. `(capture0, index, capture1)`).
-public record FindFirstNode(
-        int[] argumentPermutation
-) implements HIRNode {
+/// A positive step starts at `cBottom` and scans up to `cTop`, inclusive. A
+/// negative step starts at `cTop` and scans down to `cBottom`, inclusive,
+/// skipping the scan when `cTop <= cBottom`. The result is the first matching
+/// coordinate or the destination bound if none matches.
+///
+/// Each probe passes `[volume, offsetX, offsetY, offsetZ, captures...]` to the
+/// predicate. The probe coordinate is inserted in the scan axis's offset slot.
+public enum FindFirstNode implements HIRNode {
 
-    public FindFirstNode {
-        argumentPermutation = argumentPermutation.clone();
-    }
+    SCAN_X, SCAN_Y, SCAN_Z;
+
+    public static final int VOLUME_SLOT = 0;
+    public static final int STEP_SLOT = 1;
+    public static final int BOTTOM_SLOT = 2;
+    public static final int TOP_SLOT = 3;
+    public static final int FIRST_OFFSET_SLOT = 4;
+    public static final int FIRST_CAPTURE_SLOT = 6;
 
     @Override
     public void lowerToMid(IrGraph graph, int id, Canonicalizer canonicalizer) {
@@ -51,15 +49,12 @@ public record FindFirstNode(
 
     @Override
     public IrType compute(IrGraph graph, int id, GraphContext ctx) {
-        final var lowerBound = (IntegerType) TypeUtil.getValueType(graph, IrNode.data(graph, id, 0));
-        final var upperBound = (IntegerType) TypeUtil.getValueType(graph, IrNode.data(graph, id, 1));
-        if (!lowerBound.isDetermined() || !upperBound.isDetermined()) {
+        final var bottom = (IntegerType) TypeUtil.getValueType(graph, IrNode.data(graph, id, BOTTOM_SLOT));
+        final var top = (IntegerType) TypeUtil.getValueType(graph, IrNode.data(graph, id, TOP_SLOT));
+        if (!bottom.isDetermined() || !top.isDetermined()) {
             return null;
         }
-        // The result is either a matched index between the bounds or the end
-        // bound itself.
-        return IntegerType.range(Math.min(lowerBound.min(), upperBound.min()),
-                Math.max(lowerBound.max(), upperBound.max()));
+        return IntegerType.range(Math.min(bottom.min(), top.min()), Math.max(bottom.max(), top.max()));
     }
 
     @Override
@@ -69,12 +64,7 @@ public record FindFirstNode(
 
     @Override
     public boolean isEqual(IrNode that) {
-        return that instanceof FindFirstNode(int[] other) && Arrays.equals(argumentPermutation, other);
-    }
-
-    @Override
-    public int hash() {
-        return Arrays.hashCode(argumentPermutation);
+        return that == this;
     }
 
     @Override

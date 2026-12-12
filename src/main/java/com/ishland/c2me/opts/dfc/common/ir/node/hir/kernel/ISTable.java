@@ -11,7 +11,7 @@ import it.unimi.dsi.fastutil.floats.FloatList;
 
 /// Dispatch metadata for an {@link IntervalSelectNode}. For n thresholds,
 /// memory operands 0 through n are branch kernel descriptors in selection
-/// order. Operand n is the fallback. Each branch samples the caller's volume.
+/// order. Operand n is the fallback. The selector supplies the branch arguments.
 public record ISTable(FloatList thresholds) implements MarkerHIRNode {
 
     public ISTable {

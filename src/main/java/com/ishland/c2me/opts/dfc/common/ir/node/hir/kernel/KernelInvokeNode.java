@@ -10,11 +10,10 @@ import com.ishland.c2me.opts.dfc.common.ir.type.FormalType;
 import com.ishland.c2me.opts.dfc.common.ir.type.IrType;
 import com.ishland.c2me.opts.dfc.common.ir.type.util.TypeUtil;
 
-/// Invokes the {@link KernelNode} at memory operand 0 and yields its value.
+/// Invokes the {@link KernelNode} at memory operand 0 using the ordered value
+/// operands as arguments. Value operand 0 is a {@link PackedVolumeNode}.
 public enum KernelInvokeNode implements HIRNode {
 
-    /// Memory operand 1 is a {@link PackedVolumeNode} describing the work item.
-    /// Lowering can batch calls into fills and replace each call with a load.
     INVOKE;
 
     @Override

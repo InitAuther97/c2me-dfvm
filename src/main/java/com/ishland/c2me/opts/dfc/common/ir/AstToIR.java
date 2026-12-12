@@ -10,10 +10,9 @@ import com.ishland.c2me.opts.dfc.common.ir.node.hir.kernel.KernelArgumentNode;
 import com.ishland.c2me.opts.dfc.common.ir.node.hir.kernel.KernelRootNode;
 import com.ishland.c2me.opts.dfc.common.ir.node.hir.kernel.KernelNode;
 import com.ishland.c2me.opts.dfc.common.ir.node.hir.group.GroupNode;
-import com.ishland.c2me.opts.dfc.common.ir.node.hir.volume.DensityVolumeNode;
-import com.ishland.c2me.opts.dfc.common.ir.node.hir.volume.VolumeUtil;
 import com.ishland.c2me.opts.dfc.common.ir.node.hir.kernel.KernelInvokeNode;
 import com.ishland.c2me.opts.dfc.common.ir.node.hir.kernel.PackedVolumeNode;
+import com.ishland.c2me.opts.dfc.common.ir.node.hir.kernel.UnpackVolumeNode;
 import com.ishland.c2me.opts.dfc.common.ir.node.hir.value.LerpNode;
 import com.ishland.c2me.opts.dfc.common.ir.node.hir.value.TestFPNode;
 import com.ishland.c2me.opts.dfc.common.ir.node.hir.value.TestINode;
@@ -39,7 +38,9 @@ import com.ishland.c2me.opts.dfc.common.ir.node.mir.value.operator.cond.SelectNo
 import com.ishland.c2me.opts.dfc.common.ir.stamp.ForeignKernelStamp;
 import com.ishland.c2me.opts.dfc.common.ir.stamp.NoiseKernelTemplates;
 import com.ishland.c2me.opts.dfc.common.ir.stamp.NoiseKernelTemplates.BlendedComponent;
+import com.ishland.c2me.opts.dfc.common.ir.type.IrType;
 import com.ishland.c2me.opts.dfc.common.ir.type.mir.FloatType;
+import com.ishland.c2me.opts.dfc.common.ir.type.mir.IntegerType;
 import it.unimi.dsi.fastutil.floats.FloatList;
 import net.minecraft.util.math.Direction;
 import net.minecraft.util.math.noise.BlendedNoiseSampler;
@@ -59,16 +60,17 @@ import net.minecraft.world.gen.densityfunction.OffsetDensityFunction;
 import net.minecraft.world.gen.densityfunction.RangeChoiceDensityFunction;
 import net.minecraft.world.gen.densityfunction.SliceDensityFunction;
 import net.minecraft.world.gen.densityfunction.UnaryOperationDensityFunction;
+import org.jetbrains.annotations.Nullable;
 
 import java.util.IdentityHashMap;
+import java.util.List;
 import java.util.Map;
 
 /// Lowers a vanilla {@link DensityFunction} tree into our IR.
 ///
 /// Value types map to ordinary IR operations. A {@link KernelInvokeNode}
-/// samples the callee at one explicit work item — a degenerate volume whose
-/// origin is the mapped coordinate, derived from the enclosing kernel's
-/// arguments. A slice is a single invocation with one substituted
+/// samples the callee at an explicit work item supplied by the caller.
+/// A slice is a single invocation with one substituted
 /// coordinate; an interpolation samples the eight corners of the lane's
 /// containing cell with eight invocations and combines them with vanilla's
 /// lerp3. The invocation lowering batches invokes of the same callee into one
@@ -76,97 +78,74 @@ import java.util.Map;
 /// accumulation is intentionally dropped for interpolation.
 ///
 /// An {@link IntervalSelectNode} dispatches to branch kernels through an
-/// {@link ISTable}. Each branch uses the same symbolic volume as the caller.
+/// {@link ISTable}. It supplies the same launch and coordinate operands to
+/// each branch.
 ///
-/// Every generated kernel declares the nine sampling region fields of
-/// {@link net.minecraft.util.math.noise.SamplingRegion} as i32
-/// {@link KernelArgumentNode}s, in its record order (`sizeX` .. `stepBlockZ`),
-/// and callers adapt their volume by packing matching expressions into a
-/// {@link PackedVolumeNode}. The work-item coordinate is not a separate
-/// input: a kernel is always invoked from within another kernel, so its
-/// coordinate is derived from its own arguments (the packed volume's
-/// origin), and coordinate-consuming nodes read it structurally from the
-/// argument nodes. Arguments unused by a kernel are left for dead argument
-/// elimination to prune. Each kernel is a pure value DAG attached to a
-/// KernelRootNode; the root kernel is the first root under START. Executable
-/// control flow is introduced only during MIR lowering. Descriptors consume their
-/// symbolic sampling volume, derived from a non-numbered group marker.
+/// Standard body kernels take the packed launch volume followed by the
+/// work-item offset. The body unpacks the volume and computes the sample
+/// position as origin plus offset. Each kernel body is a pure value DAG attached to a
+/// KernelRootNode. The root kernel is the first root under START. Descriptors
+/// consume the group marker, and MIR lowering introduces executable control.
 ///
-/// Kernels may also declare custom formats: a predicate kernel used by
-/// {@link FindFirstNode} takes `(x, y, z)` and returns whether the density is
-/// positive; the scan forwards captured coordinates through the node's
-/// constant argument permutation. Shared density function instances are
+/// A {@link FindFirstNode} predicate receives the shared volume of search
+/// lines and the offsets of one probe. It returns whether the density at
+/// that probe is positive. Shared density function instances are
 /// mapped once per kernel; sharing across a kernel boundary is intentionally
-/// not preserved because the work-item space differs. The invocation volume
-/// can also carry the f64 coordinates supplied to a noise kernel.
+/// not preserved because the work-item space differs. Foreign kernels bind
+/// their value operands according to their stamp.
 /// Unsupported forms throw {@link UnsupportedOperationException}.
 public class AstToIR {
 
-    private static final String[] ARGUMENT_NAMES = {
-            "sizeX", "sizeY", "sizeZ",
-            "minBlockX", "minBlockY", "minBlockZ",
-            "stepBlockX", "stepBlockY", "stepBlockZ"
-    };
+    private static final List<IrType> POINT_TYPES = List.of(IntegerType.BOT, IntegerType.BOT, IntegerType.BOT);
+    private static final List<IrType> BODY_PARAMETERS = KernelNode.launchParameterTypes(POINT_TYPES);
 
-    private static final int ARG_SIZE_X = 0;
-    private static final int ARG_SIZE_Z = 2;
-    private static final int ARG_MIN_X = 3;
-    private static final int ARG_MIN_Y = 4;
-    private static final int ARG_MIN_Z = 5;
-    private static final int ARG_STEP_X = 6;
-    private static final int ARG_STEP_Z = 8;
-
-    /// The work-item coordinate of the kernel being mapped: coordinate-
-    /// consuming types read these nodes instead of assuming an argument
-    /// layout, so kernels can declare custom formats.
-    private record Coordinates(int x, int y, int z, int volume, int packedVolume) {
+    private record Point(int x, int y, int z) {
     }
 
-    private record Kernel(int descriptor, int root) {
+    private record Axis(int origin, int size, int stride, boolean projected) {
+        private Axis(int origin, int size, int stride) {
+            this(origin, size, stride, false);
+        }
+    }
+
+    private record Launch(Axis x, Axis y, Axis z) {
+    }
+
+    private record Coordinates(Launch launch, Point offset, Point position) {
+    }
+
+    private record Kernel(int descriptor, int root, int volume) {
     }
 
     public static GraphContext lower(DensityFunction function) {
         final AstToIR lowering = new AstToIR();
-        final int group = lowering.graph.addNode(GroupNode.TAG);
-        final int volume = lowering.graph.addNode(DensityVolumeNode.UNKNOWN);
-        lowering.graph.getMemory().appendEdge(group, volume);
-        lowering.buildKernel(function, volume);
+        lowering.buildKernel(function, null);
         return lowering.context;
     }
 
     private final GraphContext context = new GraphContext();
     private final IrGraph graph = context.getIrGraph();
+    private final int group = graph.addNode(GroupNode.TAG);
     private int nextKernelId;
 
     private AstToIR() {
     }
 
-    /// Builds a standard density kernel with the volume format and returns
+    /// Builds a density kernel with the standard coordinate arguments and returns
     /// the callee's descriptor id.
-    private int buildKernel(DensityFunction function, int volume) {
-        final Kernel kernel = createKernel("df/" + this.nextKernelId++ + ": " + function.getClass().getSimpleName(), volume);
-        final int[] arguments = new int[ARGUMENT_NAMES.length];
-        for (int i = 0; i < arguments.length; i++) {
-            arguments[i] = addArgument(kernel, ARGUMENT_NAMES[i]);
-        }
-        final int packedVolume = addNode(PackedVolumeNode.INSTANCE, arguments);
-        final int value = mapFunction(function, new IdentityHashMap<>(),
-                new Coordinates(arguments[ARG_MIN_X], arguments[ARG_MIN_Y], arguments[ARG_MIN_Z], volume, packedVolume));
+    private int buildKernel(DensityFunction function, @Nullable Launch callLaunch) {
+        final Kernel kernel = createKernel(new KernelNode("df/" + this.nextKernelId++ + ": " + function.getClass().getSimpleName(),
+                BODY_PARAMETERS, 1));
+        final int value = mapFunction(function, new IdentityHashMap<>(), kernelCoordinates(kernel, callLaunch));
         finishKernel(kernel, value);
         return kernel.descriptor();
     }
 
-    /// Builds a boolean predicate kernel over the given density function,
-    /// returning whether it is positive. The callee format is `(x, y, z)`, so
-    /// a caller can feed it captured coordinates through the argument
-    /// permutation of a {@link FindFirstNode}.
-    private int buildPredicateKernel(DensityFunction function, int volume) {
-        final Kernel kernel = createKernel("predicate/" + this.nextKernelId++ + ": " + function.getClass().getSimpleName(), volume);
-        final int x = addArgument(kernel, "x");
-        final int y = addArgument(kernel, "y");
-        final int z = addArgument(kernel, "z");
-        final int packedVolume = packAt(x, y, z, addNode(new IntConstantNode(1)));
-        final int value = mapFunction(function, new IdentityHashMap<>(), new Coordinates(x, y, z, volume, packedVolume));
+    /// Builds a boolean predicate with the standard volume and offset signature.
+    private int buildPredicateKernel(DensityFunction function, Launch probeLaunch) {
+        final Kernel kernel = createKernel(new KernelNode("predicate/" + this.nextKernelId++ + ": " + function.getClass().getSimpleName(),
+                BODY_PARAMETERS, 1));
+        final int value = mapFunction(function, new IdentityHashMap<>(), kernelCoordinates(kernel, probeLaunch));
         final int predicate = addNode(TestFPNode.MIN_INCLUSIVE_MAX_INCLUSIVE,
                 addNode(FPConvertNode.F2D, value),
                 addNode(new DoubleConstantNode(Math.nextUp(0.0))),
@@ -175,19 +154,29 @@ public class AstToIR {
         return kernel.descriptor();
     }
 
-    private Kernel createKernel(String name, int volume) {
-        final int descriptor = graph.addNode(new KernelNode(name));
-        graph.getMemory().appendEdge(volume, descriptor);
+    private Coordinates kernelCoordinates(Kernel kernel, @Nullable Launch callLaunch) {
+        final Launch launch = unpackLaunch(kernel.volume(), callLaunch);
+        final Point offset = new Point(addArgument(kernel.descriptor(), 1, "offsetX"),
+                addArgument(kernel.descriptor(), 2, "offsetY"), addArgument(kernel.descriptor(), 3, "offsetZ"));
+        final Point position = new Point(addNode(AddINode.ADD_I, launch.x().origin(), offset.x()),
+                addNode(AddINode.ADD_I, launch.y().origin(), offset.y()), addNode(AddINode.ADD_I, launch.z().origin(), offset.z()));
+        return new Coordinates(launch, offset, position);
+    }
+
+    private Kernel createKernel(KernelNode node) {
+        final int descriptor = graph.addNode(node);
+        graph.getMemory().appendEdge(group, descriptor);
         final int root = graph.addNode(KernelRootNode.ROOT);
         graph.getMemory().appendEdge(descriptor, root);
         graph.getControl().appendEdge(context.getProgramStart(), root);
         graph.getControl().appendEdge(root, context.getProgramEnd());
-        return new Kernel(descriptor, root);
+        return new Kernel(descriptor, root, addArgument(descriptor, 0, "volume"));
     }
 
-    private int addArgument(Kernel kernel, String name) {
-        final int argument = graph.addNode(new KernelArgumentNode(name));
-        graph.getMemory().appendEdge(kernel.descriptor(), argument);
+    private int addArgument(int descriptor, int slot, String name) {
+        final var kernel = (KernelNode) graph.getNode(descriptor);
+        final int argument = graph.addNode(new KernelArgumentNode(slot, name, kernel.parameterTypes().get(slot)));
+        graph.getMemory().appendEdge(descriptor, argument);
         return argument;
     }
 
@@ -256,62 +245,56 @@ public class AstToIR {
     private int mapNoise(NoiseDensityFunction function, Map<DensityFunction, Integer> mapped, Coordinates coordinates) {
         final DensityFunction zero = DensityFunctionTypes.zero();
         final boolean shiftY = !function.shiftY().equals(zero);
+        final Point position = coordinates.position();
         if (!shiftY && function.shiftX().equals(zero) && function.shiftZ().equals(zero)) {
             final var stamp = NoiseKernelTemplates.bindUnshiftedNoise(function.noise(), function.xzScale(), function.yScale());
-            return invokeNoise(stamp, coordinates.volume(), packNoiseCoordinates(coordinates.packedVolume()));
+            return invokeNoise(stamp, coordinates.launch(), widenCoordinates(position));
         }
 
         final int xzScale = addNode(new DoubleConstantNode(function.xzScale()));
         final int yScale = addNode(new DoubleConstantNode(function.yScale()));
-        final int x = addNoiseShift(scaleNoiseCoordinate(coordinates.x(), xzScale),
+        final int x = addNoiseShift(scaleNoiseCoordinate(position.x(), xzScale),
                 mapFunction(function.shiftX(), mapped, coordinates));
-        final int scaledY = scaleNoiseCoordinate(coordinates.y(), yScale);
+        final int scaledY = scaleNoiseCoordinate(position.y(), yScale);
         final int y = shiftY ? addNoiseShift(scaledY, mapFunction(function.shiftY(), mapped, coordinates)) : scaledY;
-        final int z = addNoiseShift(scaleNoiseCoordinate(coordinates.z(), xzScale),
+        final int z = addNoiseShift(scaleNoiseCoordinate(position.z(), xzScale),
                 mapFunction(function.shiftZ(), mapped, coordinates));
-        final int sampledVolume = packNoiseCoordinates(coordinates.packedVolume(), x, y, z);
-        return invokeNoise(NoiseKernelTemplates.bindShiftedNoise(function.noise()), coordinates.volume(), sampledVolume);
+        return invokeNoise(NoiseKernelTemplates.bindShiftedNoise(function.noise()), coordinates.launch(), new Point(x, y, z));
     }
 
     private int mapOffsetNoise(OffsetDensityFunction function, Coordinates coordinates) {
         final var noise = function.offsetNoise();
-        final int volume = coordinates.volume();
-        final int packedVolume = coordinates.packedVolume();
+        final Launch launch = coordinates.launch();
+        final Point position = coordinates.position();
         final int sample = switch (function) {
             case OffsetDensityFunction.Shift ignored -> invokeNoise(
-                    NoiseKernelTemplates.bindUnshiftedNoise(noise, 0.25, 0.25), volume, packNoiseCoordinates(packedVolume));
+                    NoiseKernelTemplates.bindUnshiftedNoise(noise, 0.25, 0.25), launch, widenCoordinates(position));
             case OffsetDensityFunction.ShiftA ignored -> invokeNoise(
-                    NoiseKernelTemplates.bindUnshiftedNoise(noise, 0.25, 0.0), volume, packNoiseCoordinates(packedVolume));
-            case OffsetDensityFunction.ShiftB ignored -> invokeNoise(
-                    NoiseKernelTemplates.bindUnshiftedNoise(noise, 0.25, 0.25),
-                    VolumeUtil.transposeForShiftB(graph, volume), packNoiseCoordinates(packTransposedVolume(packedVolume)));
+                    NoiseKernelTemplates.bindUnshiftedNoise(noise, 0.25, 0.0), launch, widenCoordinates(position));
+            case OffsetDensityFunction.ShiftB ignored -> {
+                final int one = addNode(new IntConstantNode(1));
+                final int zero = addNode(new IntConstantNode(0));
+                final Launch transposed = new Launch(launch.z(), launch.x(), new Axis(zero, one, one));
+                yield invokeNoise(NoiseKernelTemplates.bindUnshiftedNoise(noise, 0.25, 0.25), transposed,
+                        widenCoordinates(new Point(position.z(), position.x(), zero)));
+            }
             default -> throw new UnsupportedOperationException("Unsupported offset density function: " + function.getClass().getName());
         };
         return addNode(MulFPNode.MUL_F, sample, addNode(new FloatConstantNode(4.0f)));
     }
 
-    private int packTransposedVolume(int packedVolume) {
-        final var fields = graph.getValue().getOperands(packedVolume);
-        final int one = addNode(new IntConstantNode(1));
-        final int zero = addNode(new IntConstantNode(0));
-        return addNode(PackedVolumeNode.INSTANCE,
-                fields.getInt(ARG_SIZE_Z), fields.getInt(ARG_SIZE_X), one,
-                fields.getInt(ARG_MIN_Z), fields.getInt(ARG_MIN_X), zero,
-                fields.getInt(ARG_STEP_Z), fields.getInt(ARG_STEP_X), one);
-    }
-
     private int mapBlendedNoise(BlendedNoiseSampler function, Coordinates coordinates) {
         final double xzScale = 684.412 * function.xzScale();
         final double yScale = 684.412 * function.yScale();
-        final int volume = coordinates.volume();
-        final int packedVolume = packNoiseCoordinates(coordinates.packedVolume());
+        final Launch launch = coordinates.launch();
+        final Point position = widenCoordinates(coordinates.position());
         final int main = invokeNoise(NoiseKernelTemplates.bindBlendedComponent(function, BlendedComponent.MAIN,
-                xzScale / function.xzFactor(), yScale / function.yFactor()), volume, packedVolume);
+                xzScale / function.xzFactor(), yScale / function.yFactor()), launch, position);
         final int alpha = clampFloat(addNode(AddFPNode.ADD_F, main, addNode(new FloatConstantNode(0.5f))), 0.0f, 1.0f);
         final int min = invokeNoise(NoiseKernelTemplates.bindBlendedComponent(function, BlendedComponent.MIN_LIMIT,
-                xzScale, yScale), volume, packedVolume);
+                xzScale, yScale), launch, position);
         final int max = invokeNoise(NoiseKernelTemplates.bindBlendedComponent(function, BlendedComponent.MAX_LIMIT,
-                xzScale, yScale), volume, packedVolume);
+                xzScale, yScale), launch, position);
         return addNode(LerpNode.LERP_EXACT, alpha, min, max);
     }
 
@@ -323,34 +306,25 @@ public class AstToIR {
         return addNode(AddFPNode.ADD_D, scaledCoordinate, addNode(FPConvertNode.F2D, shift));
     }
 
-    private int packNoiseCoordinates(int packedVolume) {
-        final var fields = graph.getValue().getOperands(packedVolume);
-        return packNoiseCoordinates(packedVolume,
-                addNode(FPConvertNode.I2D, fields.getInt(ARG_MIN_X)),
-                addNode(FPConvertNode.I2D, fields.getInt(ARG_MIN_Y)),
-                addNode(FPConvertNode.I2D, fields.getInt(ARG_MIN_Z)));
+    private Point widenCoordinates(Point position) {
+        return new Point(addNode(FPConvertNode.I2D, position.x()),
+                addNode(FPConvertNode.I2D, position.y()), addNode(FPConvertNode.I2D, position.z()));
     }
 
-    private int packNoiseCoordinates(int packedVolume, int x, int y, int z) {
-        final int sampledVolume = addNode(PackedVolumeNode.WITH_SAMPLE_COORDINATES, x, y, z);
-        graph.getMemory().appendEdge(packedVolume, sampledVolume);
-        return sampledVolume;
-    }
-
-    private int invokeNoise(ForeignKernelStamp stamp, int volume, int packedVolume) {
+    private int invokeNoise(ForeignKernelStamp stamp, Launch launch, Point position) {
         final int callee = graph.addNode(new KernelNode(stamp.target(), FloatType.ALL, stamp));
-        graph.getMemory().appendEdge(volume, callee);
-        return invoke(callee, packedVolume);
+        graph.getMemory().appendEdge(group, callee);
+        return invoke(callee, launch, position);
     }
 
     private int mapIntervalSelect(IntervalSelectDensityFunction function, Map<DensityFunction, Integer> mapped, Coordinates coordinates) {
         final int selector = mapFunction(function.input(), mapped, coordinates);
         final int table = graph.addNode(new ISTable(function.thresholds()));
         for (DensityFunction branch : function.functions()) {
-            final int callee = buildKernel(branch, coordinates.volume());
+            final int callee = buildKernel(branch, coordinates.launch());
             graph.getMemory().appendEdge(callee, table);
         }
-        return addIntervalSelect(IntervalSelectNode.INTERVAL_SELECT, selector, table);
+        return addIntervalSelect(IntervalSelectNode.INTERVAL_SELECT, selector, table, coordinates);
     }
 
     private int mapRangeChoice(RangeChoiceDensityFunction function, Map<DensityFunction, Integer> mapped, Coordinates coordinates) {
@@ -360,16 +334,17 @@ public class AstToIR {
         // Equal thresholds leave the middle branch unreachable for an empty range.
         final FloatList thresholds = min < max ? FloatList.of(min, max) : FloatList.of(0.0F, 0.0F);
         final int table = graph.addNode(new ISTable(thresholds));
-        final int outside = buildKernel(function.whenOutOfRange(), coordinates.volume());
-        final int inside = buildKernel(function.whenInRange(), coordinates.volume());
+        final int outside = buildKernel(function.whenOutOfRange(), coordinates.launch());
+        final int inside = buildKernel(function.whenInRange(), coordinates.launch());
         graph.getMemory().appendEdge(outside, table);
         graph.getMemory().appendEdge(inside, table);
         graph.getMemory().appendEdge(outside, table);
-        return addIntervalSelect(IntervalSelectNode.RANGE_CHOICE, selector, table);
+        return addIntervalSelect(IntervalSelectNode.RANGE_CHOICE, selector, table, coordinates);
     }
 
-    private int addIntervalSelect(IntervalSelectNode operation, int selector, int table) {
-        final int select = addNode(operation, selector);
+    private int addIntervalSelect(IntervalSelectNode operation, int selector, int table, Coordinates coordinates) {
+        final Point offset = coordinates.offset();
+        final int select = addNode(operation, selector, packVolume(coordinates.launch()), offset.x(), offset.y(), offset.z());
         graph.getMemory().appendEdge(table, select);
         return select;
     }
@@ -400,9 +375,9 @@ public class AstToIR {
     /// `fromValue`.
     private int mapGradient(GradientDensityFunction gradient, Coordinates coordinates) {
         final int coordinate = switch (gradient.axis()) {
-            case X -> coordinates.x();
-            case Y -> coordinates.y();
-            case Z -> coordinates.z();
+            case X -> coordinates.position().x();
+            case Y -> coordinates.position().y();
+            case Z -> coordinates.position().z();
         };
         final int from = gradient.fromCoordinate();
         final int to = gradient.toCoordinate();
@@ -452,14 +427,27 @@ public class AstToIR {
     /// A slice substitutes one axis of the lane's coordinate and samples the
     /// input there: a single per-item invocation, with no combine step.
     private int mapSlice(SliceDensityFunction slice, Coordinates coordinates) {
-        final int callee = buildKernel(slice.input(),
-                VolumeUtil.slice(graph, coordinates.volume(), slice.axis(), slice.coordinate()));
+        return invokeSlice(slice.input(), coordinates, slice.axis(), slice.coordinate());
+    }
+
+    private int invokeSlice(DensityFunction function, Coordinates coordinates, Direction.Axis axis, int coordinate) {
+        final int fixed = addNode(new IntConstantNode(coordinate));
         final int one = addNode(new IntConstantNode(1));
-        final int coordinate = addNode(new IntConstantNode(slice.coordinate()));
-        final int x = slice.axis() == Direction.Axis.X ? coordinate : coordinates.x();
-        final int y = slice.axis() == Direction.Axis.Y ? coordinate : coordinates.y();
-        final int z = slice.axis() == Direction.Axis.Z ? coordinate : coordinates.z();
-        return invokeAt(callee, x, y, z, one);
+        final int zero = addNode(new IntConstantNode(0));
+        final Launch parent = coordinates.launch();
+        final Axis fixedAxis = new Axis(fixed, one, one);
+        final Point offset = coordinates.offset();
+        final Launch launch = switch (axis) {
+            case X -> new Launch(fixedAxis, parent.y(), parent.z());
+            case Y -> new Launch(parent.x(), fixedAxis, parent.z());
+            case Z -> new Launch(parent.x(), parent.y(), fixedAxis);
+        };
+        final Point slicedOffset = switch (axis) {
+            case X -> new Point(zero, offset.y(), offset.z());
+            case Y -> new Point(offset.x(), zero, offset.z());
+            case Z -> new Point(offset.x(), offset.y(), zero);
+        };
+        return invoke(buildKernel(function, launch), launch, slicedOffset);
     }
 
     /// An interpolator samples the input at the eight corners of the lane's
@@ -468,18 +456,23 @@ public class AstToIR {
     /// derived from the lane's coordinate); batching these invocations into a
     /// single volume fill is the invocation lowering's job.
     private int mapInterpolated(InterpolatedDensityFunction interpolated, Coordinates coordinates) {
-        final int callee = buildKernel(interpolated.input(),
-                VolumeUtil.interpolate(graph, coordinates.volume(), interpolated.cellSizeXz(), interpolated.cellSizeY()));
         final int cellSizeXzNode = addNode(new IntConstantNode(interpolated.cellSizeXz()));
         final int cellSizeYNode = addNode(new IntConstantNode(interpolated.cellSizeY()));
         final int one = addNode(new IntConstantNode(1));
+        final int two = addNode(new IntConstantNode(2));
+        final Launch parent = coordinates.launch();
+        final Launch launch = new Launch(interpolationAxis(parent.x(), cellSizeXzNode, one, two),
+                interpolationAxis(parent.y(), cellSizeYNode, one, two), interpolationAxis(parent.z(), cellSizeXzNode, one, two));
+        final int callee = buildKernel(interpolated.input(), launch);
+        final int volume = packVolume(launch);
+        final Point position = coordinates.position();
 
-        final int xInCell = addNode(ModINode.MOD_FLOOR, coordinates.x(), cellSizeXzNode);
-        final int yInCell = addNode(ModINode.MOD_FLOOR, coordinates.y(), cellSizeYNode);
-        final int zInCell = addNode(ModINode.MOD_FLOOR, coordinates.z(), cellSizeXzNode);
-        final int cellX = addNode(SubINode.SUB_I, coordinates.x(), xInCell);
-        final int cellY = addNode(SubINode.SUB_I, coordinates.y(), yInCell);
-        final int cellZ = addNode(SubINode.SUB_I, coordinates.z(), zInCell);
+        final int xInCell = addNode(ModINode.MOD_FLOOR, position.x(), cellSizeXzNode);
+        final int yInCell = addNode(ModINode.MOD_FLOOR, position.y(), cellSizeYNode);
+        final int zInCell = addNode(ModINode.MOD_FLOOR, position.z(), cellSizeXzNode);
+        final int cellX = addNode(SubINode.SUB_I, addNode(SubINode.SUB_I, position.x(), xInCell), launch.x().origin());
+        final int cellY = addNode(SubINode.SUB_I, addNode(SubINode.SUB_I, position.y(), yInCell), launch.y().origin());
+        final int cellZ = addNode(SubINode.SUB_I, addNode(SubINode.SUB_I, position.z(), zInCell), launch.z().origin());
         final int nextX = addNode(AddINode.ADD_I, cellX, cellSizeXzNode);
         final int nextY = addNode(AddINode.ADD_I, cellY, cellSizeYNode);
         final int nextZ = addNode(AddINode.ADD_I, cellZ, cellSizeXzNode);
@@ -488,14 +481,14 @@ public class AstToIR {
         final int alphaY = floatDivide(yInCell, interpolated.cellSizeY());
         final int alphaZ = floatDivide(zInCell, interpolated.cellSizeXz());
 
-        final int v000 = invokeAt(callee, cellX, cellY, cellZ, one);
-        final int v100 = invokeAt(callee, nextX, cellY, cellZ, one);
-        final int v010 = invokeAt(callee, cellX, nextY, cellZ, one);
-        final int v110 = invokeAt(callee, nextX, nextY, cellZ, one);
-        final int v001 = invokeAt(callee, cellX, cellY, nextZ, one);
-        final int v101 = invokeAt(callee, nextX, cellY, nextZ, one);
-        final int v011 = invokeAt(callee, cellX, nextY, nextZ, one);
-        final int v111 = invokeAt(callee, nextX, nextY, nextZ, one);
+        final int v000 = invoke(callee, volume, new Point(cellX, cellY, cellZ));
+        final int v100 = invoke(callee, volume, new Point(nextX, cellY, cellZ));
+        final int v010 = invoke(callee, volume, new Point(cellX, nextY, cellZ));
+        final int v110 = invoke(callee, volume, new Point(nextX, nextY, cellZ));
+        final int v001 = invoke(callee, volume, new Point(cellX, cellY, nextZ));
+        final int v101 = invoke(callee, volume, new Point(nextX, cellY, nextZ));
+        final int v011 = invoke(callee, volume, new Point(cellX, nextY, nextZ));
+        final int v111 = invoke(callee, volume, new Point(nextX, nextY, nextZ));
 
         // MathHelper.lerp3: lerp(alphaZ, lerp2(alphaX, alphaY, lower),
         // lerp2(alphaX, alphaY, upper))
@@ -508,6 +501,17 @@ public class AstToIR {
         return addNode(LerpNode.LERP, alphaZ, lower, upper);
     }
 
+    /// Covers both corners of every cell reached by the parent samples.
+    private Axis interpolationAxis(Axis parent, int cellSize, int one, int two) {
+        if (parent.projected()) return parent;
+        final int firstCell = addNode(DivINode.DIV_FLOOR, parent.origin(), cellSize);
+        final int lastOffset = addNode(MulINode.MUL_I, addNode(SubINode.SUB_I, parent.size(), one), parent.stride());
+        final int lastCell = addNode(DivINode.DIV_FLOOR, addNode(AddINode.ADD_I, parent.origin(), lastOffset), cellSize);
+        final int origin = addNode(MulINode.MUL_I, firstCell, cellSize);
+        final int size = addNode(AddINode.ADD_I, addNode(SubINode.SUB_I, lastCell, firstCell), two);
+        return new Axis(origin, size, cellSize);
+    }
+
     /// FindTopSurface samples the upper bound at (x, 0, z) (vanilla wraps the
     /// compiled sampler in a Y-slice at 0), floors it down onto the cell grid
     /// and scans from there toward lowerBound in cellHeight steps for the
@@ -515,49 +519,60 @@ public class AstToIR {
     /// lowerBound. The descent is expressed as a negative step; when the
     /// floored upper bound is at or below lowerBound the scan is empty and
     /// {@link FindFirstNode} returns lowerBound without probing, matching
-    /// vanilla. The predicate kernel receives the captured coordinates
-    /// through the argument permutation (x, y, z).
+    /// vanilla. The shared probe volume describes the X/Z grid, with the
+    /// actual Y coordinate supplied by each probe.
     private int mapFindTopSurface(FindTopSurfaceDensityFunction function, Coordinates coordinates) {
-        final int predicate = buildPredicateKernel(function.density(),
-                VolumeUtil.findTopSurface(graph, coordinates.volume()));
-        final int upperCallee = buildKernel(function.upperBound(),
-                VolumeUtil.slice(graph, coordinates.volume(), Direction.Axis.Y, 0));
+        final Launch parent = coordinates.launch();
+        final Launch probeLaunch = new Launch(parent.x(), projectedAxis(), parent.z());
+        final int predicate = buildPredicateKernel(function.density(), probeLaunch);
         final int cellHeight = function.cellHeight();
-        final int one = addNode(new IntConstantNode(1));
-        final int upperBound = invokeAt(upperCallee, coordinates.x(),
-                addNode(new IntConstantNode(0)), coordinates.z(), one);
+        final int upperBound = invokeSlice(function.upperBound(), coordinates, Direction.Axis.Y, 0);
         // topY = floor(upperBound / cellHeight) * cellHeight
         final int topY = addNode(MulINode.MUL_I,
                 addNode(FPConvertNode.F2I, addNode(RoundFPNode.FLOOR_F,
                         addNode(DivFPNode.DIV_F, upperBound, addNode(new FloatConstantNode(cellHeight))))),
                 addNode(new IntConstantNode(cellHeight)));
-        final int findFirst = addNode(new FindFirstNode(new int[]{1, 0, 2}),
+        final int findFirst = addNode(FindFirstNode.SCAN_Y,
+                packVolume(probeLaunch),
+                addNode(new IntConstantNode(-cellHeight)),
                 addNode(new IntConstantNode(function.lowerBound())),
                 topY,
-                addNode(new IntConstantNode(-cellHeight)),
-                coordinates.x(),
-                coordinates.z());
+                coordinates.offset().x(),
+                coordinates.offset().z());
         graph.getMemory().appendEdge(predicate, findFirst);
         return addNode(FPConvertNode.I2F, findFirst);
     }
 
-    /// Samples the callee at one explicit work item: a degenerate volume whose
-    /// minimum is the coordinate.
-    private int invokeAt(int callee, int x, int y, int z, int one) {
-        return invoke(callee, packAt(x, y, z, one));
+    private Axis projectedAxis() {
+        final int zero = addNode(new IntConstantNode(0));
+        final int one = addNode(new IntConstantNode(1));
+        return new Axis(zero, zero, one, true);
     }
 
-    private int packAt(int x, int y, int z, int one) {
-        return addNode(PackedVolumeNode.INSTANCE,
-                one, one, one,
-                x, y, z,
-                one, one, one);
+    private Launch unpackLaunch(int volume, @Nullable Launch callLaunch) {
+        return new Launch(
+                callLaunch != null && callLaunch.x().projected() ? projectedAxis() : new Axis(
+                        addNode(UnpackVolumeNode.ORIGIN_X, volume), addNode(UnpackVolumeNode.SIZE_X, volume), addNode(UnpackVolumeNode.STRIDE_X, volume)),
+                callLaunch != null && callLaunch.y().projected() ? projectedAxis() : new Axis(
+                        addNode(UnpackVolumeNode.ORIGIN_Y, volume), addNode(UnpackVolumeNode.SIZE_Y, volume), addNode(UnpackVolumeNode.STRIDE_Y, volume)),
+                callLaunch != null && callLaunch.z().projected() ? projectedAxis() : new Axis(
+                        addNode(UnpackVolumeNode.ORIGIN_Z, volume), addNode(UnpackVolumeNode.SIZE_Z, volume), addNode(UnpackVolumeNode.STRIDE_Z, volume)));
     }
 
-    private int invoke(int callee, int packedVolume) {
-        final int invoke = graph.addNode(KernelInvokeNode.INVOKE);
+    private int packVolume(Launch launch) {
+        return addNode(PackedVolumeNode.PACK,
+                launch.x().origin(), launch.y().origin(), launch.z().origin(),
+                launch.x().size(), launch.y().size(), launch.z().size(),
+                launch.x().stride(), launch.y().stride(), launch.z().stride());
+    }
+
+    private int invoke(int callee, Launch launch, Point workItem) {
+        return invoke(callee, packVolume(launch), workItem);
+    }
+
+    private int invoke(int callee, int volume, Point workItem) {
+        final int invoke = addNode(KernelInvokeNode.INVOKE, volume, workItem.x(), workItem.y(), workItem.z());
         graph.getMemory().appendEdge(callee, invoke);
-        graph.getMemory().appendEdge(packedVolume, invoke);
         return invoke;
     }
 

@@ -8,7 +8,6 @@ import com.ishland.c2me.opts.dfc.common.ir.node.hir.CacheNode;
 import com.ishland.c2me.opts.dfc.common.ir.node.hir.group.GroupNode;
 import com.ishland.c2me.opts.dfc.common.ir.node.hir.kernel.KernelNode;
 import com.ishland.c2me.opts.dfc.common.ir.node.hir.kernel.KernelRootNode;
-import com.ishland.c2me.opts.dfc.common.ir.node.hir.volume.VolumeNode;
 import com.ishland.c2me.opts.dfc.common.ir.node.mir.cfg.ConstantPoolNode;
 import com.ishland.c2me.opts.dfc.common.ir.phase.HighTierPhase;
 import it.unimi.dsi.fastutil.ints.Int2ObjectMap;
@@ -19,7 +18,7 @@ import it.unimi.dsi.fastutil.ints.IntList;
 import java.util.BitSet;
 
 /// Eliminates CacheNodes reached by exactly one kernel body root in their group.
-/// Group ownership follows root -> descriptor -> volume transformations -> group.
+/// Group ownership follows root -> descriptor -> group.
 /// Repeated uses within one body count once. Caller-side invocation metadata is
 /// included, but callee bodies and descriptor ownership edges are not followed.
 ///
@@ -69,14 +68,11 @@ public class CacheEliminationPhase implements HighTierPhase {
     /// The input is expected to satisfy the verified HIR ownership/DAG contracts.
     private static int groupOfRoot(IrGraph graph, int root) {
         final int descriptor = IrNode.memory(graph, root, 0);
-        int volume = IrNode.memory(graph, descriptor, 1);
-        while (graph.getNode(volume) instanceof VolumeNode) {
-            volume = IrNode.memory(graph, volume, 0);
+        final int group = IrNode.memory(graph, descriptor, 1);
+        if (!(graph.getNode(group) instanceof GroupNode)) {
+            throw new IllegalStateException("Kernel root " + root + " has no group");
         }
-        if (!(graph.getNode(volume) instanceof GroupNode)) {
-            throw new IllegalStateException("Kernel root " + root + " has no group-owned volume");
-        }
-        return volume;
+        return group;
     }
 
     /// Follow value expressions and runtime metadata without entering callees.

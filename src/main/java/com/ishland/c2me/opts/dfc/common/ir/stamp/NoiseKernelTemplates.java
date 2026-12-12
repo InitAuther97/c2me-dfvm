@@ -1,27 +1,30 @@
 package com.ishland.c2me.opts.dfc.common.ir.stamp;
 
+import com.ishland.c2me.opts.dfc.common.ir.node.hir.kernel.KernelNode;
 import com.ishland.c2me.opts.dfc.common.ir.type.mir.DoubleType;
 import net.minecraft.registry.entry.RegistryEntry;
 import net.minecraft.util.math.noise.BlendedNoiseSampler;
 import net.minecraft.util.math.noise.FractalNoiseParameters;
 
 import java.util.List;
+import java.util.stream.IntStream;
 
 public final class NoiseKernelTemplates {
 
     /// Takes unscaled f64 coordinates. The source and two scales are bound.
-    private static final ForeignKernelStamp.Template UNSHIFTED_NOISE = new ForeignKernelStamp.Template(
-            ForeignKernelStamp.Kind.C_FUNCTION,
-            List.of(DoubleType.ALL, DoubleType.ALL, DoubleType.ALL),
-            3);
+    private static final ForeignKernelStamp.Template UNSHIFTED_NOISE = noiseTemplate(3);
 
     /// Samples the same fractal noise at coordinates already scaled and shifted in f64.
-    private static final ForeignKernelStamp.Template SHIFTED_NOISE = new ForeignKernelStamp.Template(
-            ForeignKernelStamp.Kind.C_FUNCTION,
-            List.of(DoubleType.ALL, DoubleType.ALL, DoubleType.ALL),
-            1);
+    private static final ForeignKernelStamp.Template SHIFTED_NOISE = noiseTemplate(1);
 
     private NoiseKernelTemplates() {
+    }
+
+    private static ForeignKernelStamp.Template noiseTemplate(int constants) {
+        final var parameters = KernelNode.launchParameterTypes(List.of(DoubleType.ALL, DoubleType.ALL, DoubleType.ALL));
+        // This scalar target takes the sample coordinates and bound constants.
+        final int[] permutation = IntStream.range(1, parameters.size() + constants).toArray();
+        return new ForeignKernelStamp.Template(ForeignKernelStamp.Kind.C_FUNCTION, parameters, constants, permutation);
     }
 
     public static ForeignKernelStamp bindUnshiftedNoise(

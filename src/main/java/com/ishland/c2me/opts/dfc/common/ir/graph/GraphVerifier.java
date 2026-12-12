@@ -2,13 +2,13 @@ package com.ishland.c2me.opts.dfc.common.ir.graph;
 
 import com.ishland.c2me.opts.dfc.common.ir.GraphContext;
 import com.ishland.c2me.opts.dfc.common.ir.LongUtil;
+import com.ishland.c2me.opts.dfc.common.ir.analysis.UniformityAnalysis;
 import com.ishland.c2me.opts.dfc.common.ir.graph.cfg.CFGAccess;
 import com.ishland.c2me.opts.dfc.common.ir.node.IrNode;
 import com.ishland.c2me.opts.dfc.common.ir.node.hir.HIRNode;
 import com.ishland.c2me.opts.dfc.common.ir.node.hir.CacheNode;
 import com.ishland.c2me.opts.dfc.common.ir.node.hir.group.GroupNode;
-import com.ishland.c2me.opts.dfc.common.ir.node.hir.volume.DensityVolumeNode;
-import com.ishland.c2me.opts.dfc.common.ir.node.hir.volume.VolumeNode;
+import com.ishland.c2me.opts.dfc.common.ir.node.hir.kernel.FindFirstNode;
 import com.ishland.c2me.opts.dfc.common.ir.node.hir.kernel.ISTable;
 import com.ishland.c2me.opts.dfc.common.ir.node.hir.kernel.IntervalSelectNode;
 import com.ishland.c2me.opts.dfc.common.ir.node.hir.kernel.KernelArgumentNode;
@@ -16,6 +16,7 @@ import com.ishland.c2me.opts.dfc.common.ir.node.hir.kernel.KernelInvokeNode;
 import com.ishland.c2me.opts.dfc.common.ir.node.hir.kernel.KernelRootNode;
 import com.ishland.c2me.opts.dfc.common.ir.node.hir.kernel.KernelNode;
 import com.ishland.c2me.opts.dfc.common.ir.node.hir.kernel.PackedVolumeNode;
+import com.ishland.c2me.opts.dfc.common.ir.node.hir.kernel.UnpackVolumeNode;
 import com.ishland.c2me.opts.dfc.common.ir.node.mir.PathSelectionNode;
 import com.ishland.c2me.opts.dfc.common.ir.node.mir.ProxyNode;
 import com.ishland.c2me.opts.dfc.common.ir.node.mir.memory.MemOpNode;
@@ -35,7 +36,9 @@ import com.ishland.c2me.opts.dfc.common.ir.node.tree.RootNode;
 import com.ishland.c2me.opts.dfc.common.ir.node.tree.TreeIRNode;
 import com.ishland.c2me.opts.dfc.common.ir.phase.PhaseStage;
 import com.ishland.c2me.opts.dfc.common.ir.type.mir.BooleanType;
-import com.ishland.c2me.opts.dfc.common.ir.type.mir.DoubleType;
+import com.ishland.c2me.opts.dfc.common.ir.type.FormalType;
+import com.ishland.c2me.opts.dfc.common.ir.type.hir.VolumeType;
+import com.ishland.c2me.opts.dfc.common.ir.type.mir.IntegerType;
 import com.ishland.c2me.opts.dfc.common.ir.type.util.TypeUtil;
 import it.unimi.dsi.fastutil.ints.IntArrayList;
 import it.unimi.dsi.fastutil.ints.IntList;
@@ -246,7 +249,7 @@ public final class GraphVerifier {
             check(!(node instanceof TreeIRNode),
                     "HIR graph must not contain tree node %s at %d", name(graph, id), id);
             if (node instanceof ProgramNode || node instanceof ConstantPoolNode || node instanceof KernelNode
-                    || node instanceof GroupNode || node instanceof VolumeNode) {
+                    || node instanceof GroupNode) {
                 check(graph.getValue().getUsages(id).isEmpty(),
                         "HIR structural node %d (%s) must not be consumed as a value", id, name(graph, id));
             }
@@ -273,36 +276,40 @@ public final class GraphVerifier {
                 check(control.getOperands(id).isEmpty() && control.getUsages(id).isEmpty(),
                         "HIR body node %d (%s) must not have control edges", id, name(graph, id));
             }
-            if (node instanceof GroupNode || node instanceof VolumeNode) {
-                verifySamplingMetadata(graph, id, node);
+            if (node instanceof GroupNode) {
+                check(graph.getValue().getOperands(id).isEmpty() && graph.getMemory().getOperands(id).isEmpty(),
+                        "GroupNode %d must not consume values or memory operands", id);
             } else if (node instanceof CacheNode) {
                 check(graph.getValue().getOperands(id).size() == 1,
                         "CacheNode %d must consume exactly one input value", id);
                 check(graph.getMemory().getOperands(id).isEmpty() && graph.getMemory().getUsages(id).isEmpty(),
                         "CacheNode %d is a value passthrough and must not have memory edges", id);
-            } else if (node instanceof IntervalSelectNode selection) {
-                verifyIntervalSelect(graph, id, selection);
             } else if (node instanceof ISTable table) {
                 verifyIntervalTable(graph, id, table);
-            } else if (node == KernelInvokeNode.INVOKE) {
-                verifyKernelInvocation(graph, id);
-            } else if (node instanceof PackedVolumeNode volume) {
-                verifyPackedVolume(graph, id, volume);
+            } else if (node instanceof PackedVolumeNode || node instanceof UnpackVolumeNode) {
+                verifyVolumeOperation(graph, id, node);
             }
-            if (node instanceof KernelArgumentNode) {
-                final int owner = kernelOwner(graph, id);
-                check(!((KernelNode) graph.getNode(owner)).isForeign(),
-                        "Foreign kernel %d must not own argument %d", owner, id);
-                check(graph.getValue().getOperands(id).isEmpty(),
-                        "KernelArgumentNode %d must not consume value operands", id);
+            if (node instanceof KernelArgumentNode argument) {
+                verifyKernelArgument(graph, id, argument);
             } else if (node instanceof KernelNode descriptor) {
                 verifyDescriptor(graph, id, descriptor);
             }
         }
         verifyHirDag(graph);
+        final UniformityAnalysis uniformity = UniformityAnalysis.build(graph);
         for (int id = 0; id < graph.nodes().size(); id++) {
-            if (graph.get(id) != null && graph.getNode(id) instanceof KernelRootNode) {
+            if (graph.get(id) == null) continue;
+            final IrNode node = graph.getNode(id);
+            if (node instanceof KernelRootNode) {
                 verifyKernelBody(graph, id, kernelOwner(graph, id));
+            } else if (node == KernelInvokeNode.INVOKE) {
+                verifyKernelInvocation(graph, id, uniformity);
+            } else if (node instanceof IntervalSelectNode selection) {
+                verifyIntervalSelect(graph, id, selection, uniformity);
+            } else if (node instanceof FindFirstNode search) {
+                verifyPredicateProbe(graph, id, search, uniformity);
+            } else if (node == PackedVolumeNode.PACK) {
+                check(uniformity.isUniform(id), "PackedVolumeNode %d must consume only uniform values", id);
             }
         }
     }
@@ -319,52 +326,146 @@ public final class GraphVerifier {
         check(graph.getValue().getOperands(id).isEmpty(),
                 "KernelNode %d must not take its body as a value operand", id);
         final IntList memory = graph.getMemory().getOperands(id);
-        check(memory.size() == 2 && graph.getNode(memory.getInt(1)) instanceof VolumeNode,
-                "KernelNode %d must consume [constantPool, volume] as memory operands, got %s", id, memory);
+        check(memory.size() == 2 && graph.getNode(memory.getInt(1)) instanceof GroupNode,
+                "KernelNode %d must consume [constantPool, group] as memory operands, got %s", id, memory);
         int roots = 0;
+        int volumeArguments = 0;
         for (int usage : graph.getMemory().getUsages(id)) {
             if (graph.getNode(usage) instanceof KernelRootNode) roots++;
+            if (graph.getNode(usage) instanceof KernelArgumentNode argument && argument.slot() == 0) volumeArguments++;
         }
         check(roots == (descriptor.isForeign() ? 0 : 1),
                 "KernelNode %d (%s) must own %d body roots, got %d",
                 id, descriptor.name(), descriptor.isForeign() ? 0 : 1, roots);
+        check(volumeArguments == (descriptor.isForeign() ? 0 : 1),
+                "KernelNode %d (%s) must own %d volume arguments, got %d",
+                id, descriptor.name(), descriptor.isForeign() ? 0 : 1, volumeArguments);
     }
 
-    private static void verifyKernelInvocation(IrGraph graph, int id) {
+    private static void verifyKernelArgument(IrGraph graph, int id, KernelArgumentNode argument) {
+        final int owner = kernelOwner(graph, id);
+        final KernelNode descriptor = (KernelNode) graph.getNode(owner);
+        check(!descriptor.isForeign(), "Foreign kernel %d must not own argument %d", owner, id);
+        check(graph.getValue().getOperands(id).isEmpty(), "KernelArgumentNode %d must not consume value operands", id);
+        final int slot = argument.slot();
+        check(slot >= 0 && slot < descriptor.parameterTypes().size() && descriptor.parameterTypes().get(slot).equals(argument.type()),
+                "KernelArgumentNode %d must match signature slot %d of kernel %d", id, slot, owner);
+    }
+
+    private static void verifyKernelInvocation(IrGraph graph, int id, UniformityAnalysis uniformity) {
         final IntList memory = graph.getMemory().getOperands(id);
-        check(memory.size() == 2 && graph.getNode(memory.getInt(0)) instanceof KernelNode
-                        && graph.getNode(memory.getInt(1)) instanceof PackedVolumeNode,
-                "Kernel invocation %d must consume a callee and a packed volume", id);
-        check(graph.getValue().getOperands(id).isEmpty(),
-                "Kernel invocation %d must supply values through its packed volume", id);
-        if (graph.getNode(memory.getInt(1)) == PackedVolumeNode.WITH_SAMPLE_COORDINATES) {
-            final var stamp = ((KernelNode) graph.getNode(memory.getInt(0))).foreign();
-            check(stamp != null && stamp.runtimeParameters().size() == 3
-                            && stamp.runtimeParameters().stream().allMatch(DoubleType.class::isInstance),
-                    "Kernel invocation %d with explicit sample coordinates must target a foreign kernel accepting three f64 coordinates", id);
+        check(memory.size() == 1 && graph.getNode(memory.getInt(0)) instanceof KernelNode,
+                "Kernel invocation %d must consume exactly one callee as a memory operand", id);
+        verifyInvocationArguments(graph, id, 0, (KernelNode) graph.getNode(memory.getInt(0)), uniformity);
+    }
+
+    private static void verifyInvocationArguments(IrGraph graph, int id, int firstArgument, KernelNode callee,
+                                                  UniformityAnalysis uniformity) {
+        final IntList arguments = graph.getValue().getOperands(id);
+        final var parameters = callee.parameterTypes();
+        check(arguments.size() - firstArgument == parameters.size(),
+                "Invocation %d must supply %d arguments to %s, got %d",
+                id, parameters.size(), callee.name(), arguments.size() - firstArgument);
+        check(graph.getNode(arguments.getInt(firstArgument)) == PackedVolumeNode.PACK,
+                "Invocation %d must supply a PackedVolumeNode as its first argument to %s", id, callee.name());
+        for (int slot = 1; slot < parameters.size(); slot++) {
+            final int argument = arguments.getInt(firstArgument + slot);
+            final var type = TypeUtil.getValueType(graph, argument);
+            check(type == FormalType.TOP || type.isSimilar(parameters.get(slot)),
+                    "Invocation %d argument %d has the wrong type for %s", id, slot, callee.name());
+            check(slot >= callee.uniformArgumentCount() || uniformity.isUniform(argument),
+                    "Invocation %d argument %d must be uniform for %s", id, slot, callee.name());
         }
     }
 
-    private static void verifyPackedVolume(IrGraph graph, int id, PackedVolumeNode volume) {
-        final IntList memory = graph.getMemory().getOperands(id);
-        final int valueCount = graph.getValue().getOperands(id).size();
-        if (volume == PackedVolumeNode.INSTANCE) {
-            check(memory.isEmpty() && valueCount == 9,
-                    "Packed block volume %d must consume nine fields", id);
+    private static void verifyVolumeOperation(IrGraph graph, int id, IrNode node) {
+        final IntList operands = graph.getValue().getOperands(id);
+        check(graph.getMemory().getOperands(id).isEmpty() && graph.getMemory().getUsages(id).isEmpty(),
+                "Volume operation %d must have only value edges", id);
+        if (node == PackedVolumeNode.PACK) {
+            check(operands.size() == PackedVolumeNode.COMPONENT_COUNT,
+                    "PackedVolumeNode %d must consume nine i32 values", id);
+            for (int operand : operands) {
+                final var type = TypeUtil.getValueType(graph, operand);
+                check(type instanceof IntegerType,
+                        "PackedVolumeNode %d has a non-i32 operand %d", id, operand);
+            }
         } else {
-            check(memory.size() == 1 && graph.getNode(memory.getInt(0)) == PackedVolumeNode.INSTANCE && valueCount == 3,
-                    "Packed sample volume %d must consume a block volume and three coordinates", id);
+            check(operands.size() == 1 && TypeUtil.getValueType(graph, operands.getInt(0)) == VolumeType.INSTANCE,
+                    "UnpackVolumeNode %d must consume exactly one volume", id);
         }
     }
 
-    private static void verifyIntervalSelect(IrGraph graph, int id, IntervalSelectNode selection) {
-        check(graph.getValue().getOperands(id).size() == 1,
-                "IntervalSelectNode %d must consume exactly one selector value", id);
+    private static void verifyPredicateProbe(IrGraph graph, int id, FindFirstNode search, UniformityAnalysis uniformity) {
+        final IntList memory = graph.getMemory().getOperands(id);
+        check(memory.size() == 1 && graph.getNode(memory.getInt(0)) instanceof KernelNode,
+                "FindFirstNode %d must consume exactly one predicate kernel", id);
+        final int callee = memory.getInt(0);
+        final KernelNode predicate = (KernelNode) graph.getNode(callee);
+        final var returnType = TypeUtil.getValueType(graph, callee);
+        check(returnType == FormalType.TOP || returnType instanceof BooleanType,
+                "FindFirstNode %d needs a boolean predicate", id);
+        final IntList operands = graph.getValue().getOperands(id);
+        check(operands.size() >= FindFirstNode.FIRST_CAPTURE_SLOT,
+                "FindFirstNode %d needs a volume, step, two bounds, and two offsets", id);
+        final int volume = operands.getInt(FindFirstNode.VOLUME_SLOT);
+        check(graph.getNode(volume) == PackedVolumeNode.PACK && uniformity.isUniform(volume),
+                "FindFirstNode %d needs a uniform packed volume", id);
+        final int axis = search.ordinal();
+        final IntList geometry = graph.getValue().getOperands(volume);
+        check(isIntConstant(graph, geometry.getInt(axis), 0)
+                        && isIntConstant(graph, geometry.getInt(axis + 3), 0)
+                        && isIntConstant(graph, geometry.getInt(axis + 6), 1),
+                "FindFirstNode %d needs origin 0, size 0, and stride 1 on its scan axis", id);
+
+        final int step = operands.getInt(FindFirstNode.STEP_SLOT);
+        final var stepType = TypeUtil.getValueType(graph, step);
+        check(stepType instanceof IntegerType integer && integer.isConstant() && integer.min() != 0 && uniformity.isUniform(step),
+                "FindFirstNode %d needs a uniform nonzero constant i32 step", id);
+        check(uniformity.isUniform(operands.getInt(FindFirstNode.BOTTOM_SLOT)),
+                "FindFirstNode %d needs a uniform bottom bound", id);
+        for (int slot = FindFirstNode.BOTTOM_SLOT; slot < FindFirstNode.FIRST_CAPTURE_SLOT; slot++) {
+            check(TypeUtil.getValueType(graph, operands.getInt(slot)) instanceof IntegerType,
+                    "FindFirstNode %d operand %d must be i32", id, slot);
+        }
+
+        final var parameters = predicate.parameterTypes();
+        final int captureCount = operands.size() - FindFirstNode.FIRST_CAPTURE_SLOT;
+        check(parameters.size() == 4 + captureCount,
+                "FindFirstNode %d predicate must take [volume, offsetX, offsetY, offsetZ, captures...]", id);
+        check(predicate.uniformArgumentCount() <= axis + 1,
+                "FindFirstNode %d predicate scan offset must be per-item", id);
+        for (int slot = 1; slot < 4; slot++) {
+            check(parameters.get(slot) instanceof IntegerType,
+                    "FindFirstNode %d predicate offset %d must be i32", id, slot - 1);
+            if (slot < predicate.uniformArgumentCount()) {
+                // The uniform prefix ends before the scan offset, so its fixed offsets are in order.
+                final int offset = operands.getInt(FindFirstNode.FIRST_OFFSET_SLOT + slot - 1);
+                check(uniformity.isUniform(offset), "FindFirstNode %d predicate offset %d must be uniform", id, slot - 1);
+            }
+        }
+        for (int i = 0; i < captureCount; i++) {
+            final var type = TypeUtil.getValueType(graph, operands.getInt(FindFirstNode.FIRST_CAPTURE_SLOT + i));
+            check(type == FormalType.TOP || type.isSimilar(parameters.get(4 + i)),
+                    "FindFirstNode %d capture %d has the wrong type for %s", id, i, predicate.name());
+        }
+    }
+
+    private static boolean isIntConstant(IrGraph graph, int id, int value) {
+        return TypeUtil.getValueType(graph, id) instanceof IntegerType type && type.isConstant() && type.min() == value;
+    }
+
+    private static void verifyIntervalSelect(IrGraph graph, int id, IntervalSelectNode selection, UniformityAnalysis uniformity) {
+        check(!graph.getValue().getOperands(id).isEmpty(), "IntervalSelectNode %d must consume a selector value", id);
         final IntList memory = graph.getMemory().getOperands(id);
         check(memory.size() == 1 && graph.getNode(memory.getInt(0)) instanceof ISTable,
                 "IntervalSelectNode %d must consume exactly one ISTable as a memory operand", id);
+        final IntList branches = graph.getMemory().getOperands(memory.getInt(0));
+        for (int branch : branches) {
+            check(graph.getNode(branch) instanceof KernelNode, "IntervalSelectNode %d requires a kernel for branch %d", id, branch);
+            verifyInvocationArguments(graph, id, 1, (KernelNode) graph.getNode(branch), uniformity);
+        }
         if (selection == IntervalSelectNode.RANGE_CHOICE) {
-            final IntList branches = graph.getMemory().getOperands(memory.getInt(0));
             check(branches.size() == 3 && branches.getInt(0) == branches.getInt(2),
                     "Range choice %d must have three branch slots with the same kernel at both ends", id);
         }
@@ -382,24 +483,7 @@ public final class GraphVerifier {
         }
     }
 
-    /// Every symbolic domain traces through transformations to a distinct group.
-    /// Acyclicity is checked separately by verifyHirDag.
-    private static void verifySamplingMetadata(IrGraph graph, int id, IrNode node) {
-        check(graph.getValue().getOperands(id).isEmpty(),
-                "HIR sampling metadata %d (%s) must not consume values", id, name(graph, id));
-        final IntList memory = graph.getMemory().getOperands(id);
-        if (node instanceof GroupNode) {
-            check(memory.isEmpty(), "GroupNode %d must not have memory operands, got %s", id, memory);
-        } else if (node instanceof DensityVolumeNode) {
-            check(memory.size() == 1 && graph.getNode(memory.getInt(0)) instanceof GroupNode,
-                    "DensityVolumeNode %d must consume exactly one GroupNode, got %s", id, memory);
-        } else if (node instanceof VolumeNode) {
-            check(memory.size() == 1 && graph.getNode(memory.getInt(0)) instanceof VolumeNode,
-                    "Volume transformation %d must consume exactly one VolumeNode, got %s", id, memory);
-        }
-    }
-
-    /// Marker and metadata dependencies must not introduce cycles either.
+    /// Verify that the combined value and memory dependencies form a DAG.
     private static void verifyHirDag(IrGraph graph) {
         final int[] remaining = new int[graph.nodes().size()];
         final IntArrayList ready = new IntArrayList();
@@ -422,9 +506,8 @@ public final class GraphVerifier {
         check(processed == graph.size(), "HIR value and metadata dependencies must form a DAG");
     }
 
-    /// Follow metadata too, so coordinate expressions in packed volumes are
-    /// checked against the caller's argument ownership. Callee descriptors
-    /// are markers, not edges into other bodies.
+    /// Follow value operands and metadata to check ownership of caller
+    /// arguments. A callee descriptor marks the boundary of the traversal.
     private static void verifyKernelBody(IrGraph graph, int root, int owner) {
         final BitSet visited = new BitSet();
         final IntArrayList stack = new IntArrayList();
@@ -436,7 +519,7 @@ public final class GraphVerifier {
             final IrNode node = graph.getNode(id);
             if (node instanceof KernelNode || node instanceof ConstantPoolNode) continue;
             check(!(node instanceof ProgramNode || node instanceof KernelRootNode
-                            || node instanceof GroupNode || node instanceof VolumeNode),
+                            || node instanceof GroupNode),
                     "HIR body root %d consumes structural node %d as a value or metadata", root, id);
             if (node instanceof KernelArgumentNode) {
                 check(kernelOwner(graph, id) == owner,
@@ -444,10 +527,10 @@ public final class GraphVerifier {
                 continue;
             }
             if (node instanceof ISTable) {
-                final int callerVolume = IrNode.memory(graph, owner, 1);
+                final int callerGroup = IrNode.memory(graph, owner, 1);
                 for (int branch : graph.getMemory().getOperands(id)) {
-                    check(IrNode.memory(graph, branch, 1) == callerVolume,
-                            "ISTable %d branch %d must use the volume of caller kernel %d", id, branch, owner);
+                    check(IrNode.memory(graph, branch, 1) == callerGroup,
+                            "ISTable %d branch %d must use the group of caller kernel %d", id, branch, owner);
                 }
             }
             stack.addAll(graph.getValue().getOperands(id));

@@ -6,12 +6,14 @@ import com.ishland.c2me.opts.dfc.common.ir.graph.value.GraphUtil;
 import com.ishland.c2me.opts.dfc.common.ir.graph.IrGraph;
 import com.ishland.c2me.opts.dfc.common.ir.graph.value.NodeState;
 import com.ishland.c2me.opts.dfc.common.ir.node.IrNode;
+import com.ishland.c2me.opts.dfc.common.ir.node.hir.kernel.KernelArgumentNode;
 import com.ishland.c2me.opts.dfc.common.ir.node.hir.kernel.KernelRootNode;
 import com.ishland.c2me.opts.dfc.common.ir.node.mir.cfg.ConstantPoolNode;
 import com.ishland.c2me.opts.dfc.common.ir.node.mir.cfg.FunctionBeginNode;
 import com.ishland.c2me.opts.dfc.common.ir.node.mir.cfg.ProgramNode;
 import com.ishland.c2me.opts.dfc.common.ir.node.mir.cfg.ReturnNode;
 import com.ishland.c2me.opts.dfc.common.ir.node.tree.RootNode;
+import com.ishland.c2me.opts.dfc.common.ir.type.hir.VolumeType;
 import it.unimi.dsi.fastutil.ints.IntArrayList;
 import it.unimi.dsi.fastutil.ints.IntArrays;
 
@@ -83,11 +85,12 @@ public class Canonicalizer implements Runnable {
         graph.removeNode(id);
     }
 
-    /// Graph boundaries, body roots, and MIR entries/returns are structural
-    /// anchors and survive dead code elimination even without usages.
+    /// Graph boundaries, body roots, HIR volume arguments, and MIR entries and
+    /// returns are structural anchors and survive even without usages.
     private static boolean isStructuralAnchor(IrNode node) {
         return node instanceof ProgramNode || node instanceof FunctionBeginNode
                 || node instanceof KernelRootNode || node instanceof ReturnNode
+                || (node instanceof KernelArgumentNode argument && argument.type() == VolumeType.INSTANCE)
                 || node instanceof RootNode || node instanceof ConstantPoolNode;
     }
 

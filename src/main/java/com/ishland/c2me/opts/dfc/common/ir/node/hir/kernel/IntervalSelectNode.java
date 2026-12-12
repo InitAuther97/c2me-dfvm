@@ -11,10 +11,10 @@ import com.ishland.c2me.opts.dfc.common.ir.type.mir.FloatType;
 import com.ishland.c2me.opts.dfc.common.ir.type.util.TypeUtil;
 
 /// Selects a branch kernel for the current work item. Value operand 0 is the
-/// f32 selector. Memory operand 0 is its {@link ISTable}. Select the first
+/// f32 selector. Value operand 1 is the packed volume, followed by the
+/// remaining branch arguments. Memory operand 0 is its {@link ISTable}. Select the first
 /// threshold strictly greater than the selector, or the fallback when none
-/// matches, including when the selector is NaN. The branch uses the caller's
-/// sampling coordinates and volume.
+/// matches, including when the selector is NaN.
 public enum IntervalSelectNode implements HIRNode {
 
     INTERVAL_SELECT,
