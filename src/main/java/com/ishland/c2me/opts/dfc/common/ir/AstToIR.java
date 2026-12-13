@@ -14,6 +14,9 @@ import com.ishland.c2me.opts.dfc.common.ir.node.hir.kernel.KernelInvokeNode;
 import com.ishland.c2me.opts.dfc.common.ir.node.hir.kernel.PackedVolumeNode;
 import com.ishland.c2me.opts.dfc.common.ir.node.hir.kernel.UnpackVolumeNode;
 import com.ishland.c2me.opts.dfc.common.ir.node.hir.value.LerpNode;
+import com.ishland.c2me.opts.dfc.common.ir.node.hir.value.PowerFPNode;
+import com.ishland.c2me.opts.dfc.common.ir.node.hir.value.ScaleNegativeFPNode;
+import com.ishland.c2me.opts.dfc.common.ir.node.hir.value.SqueezeFPNode;
 import com.ishland.c2me.opts.dfc.common.ir.node.hir.value.TestFPNode;
 import com.ishland.c2me.opts.dfc.common.ir.node.hir.value.TestINode;
 import com.ishland.c2me.opts.dfc.common.ir.node.mir.value.constant.DoubleConstantNode;
@@ -25,6 +28,7 @@ import com.ishland.c2me.opts.dfc.common.ir.node.mir.value.operator.AddINode;
 import com.ishland.c2me.opts.dfc.common.ir.node.mir.value.operator.DivFPNode;
 import com.ishland.c2me.opts.dfc.common.ir.node.mir.value.operator.DivINode;
 import com.ishland.c2me.opts.dfc.common.ir.node.mir.value.operator.FPConvertNode;
+import com.ishland.c2me.opts.dfc.common.ir.node.mir.value.operator.LogFPNode;
 import com.ishland.c2me.opts.dfc.common.ir.node.mir.value.operator.MaxFPNode;
 import com.ishland.c2me.opts.dfc.common.ir.node.mir.value.operator.MaxINode;
 import com.ishland.c2me.opts.dfc.common.ir.node.mir.value.operator.MinFPNode;
@@ -32,7 +36,9 @@ import com.ishland.c2me.opts.dfc.common.ir.node.mir.value.operator.MinINode;
 import com.ishland.c2me.opts.dfc.common.ir.node.mir.value.operator.ModINode;
 import com.ishland.c2me.opts.dfc.common.ir.node.mir.value.operator.MulFPNode;
 import com.ishland.c2me.opts.dfc.common.ir.node.mir.value.operator.MulINode;
+import com.ishland.c2me.opts.dfc.common.ir.node.mir.value.operator.NegateFPNode;
 import com.ishland.c2me.opts.dfc.common.ir.node.mir.value.operator.RoundFPNode;
+import com.ishland.c2me.opts.dfc.common.ir.node.mir.value.operator.SigNumFPNode;
 import com.ishland.c2me.opts.dfc.common.ir.node.mir.value.operator.SqrtFPNode;
 import com.ishland.c2me.opts.dfc.common.ir.node.mir.value.operator.SubFPNode;
 import com.ishland.c2me.opts.dfc.common.ir.node.mir.value.operator.SubINode;
@@ -61,7 +67,9 @@ import net.minecraft.world.gen.densityfunction.InterpolatedDensityFunction;
 import net.minecraft.world.gen.densityfunction.LerpDensityFunction;
 import net.minecraft.world.gen.densityfunction.NoiseDensityFunction;
 import net.minecraft.world.gen.densityfunction.OffsetDensityFunction;
+import net.minecraft.world.gen.densityfunction.PowerDensityFunction;
 import net.minecraft.world.gen.densityfunction.RangeChoiceDensityFunction;
+import net.minecraft.world.gen.densityfunction.RoundingDensityFunction;
 import net.minecraft.world.gen.densityfunction.SliceDensityFunction;
 import net.minecraft.world.gen.densityfunction.UnaryOperationDensityFunction;
 import org.jetbrains.annotations.Nullable;
@@ -139,7 +147,7 @@ public class AstToIR {
     /// the callee's descriptor id.
     private int buildKernel(DensityFunction function, @Nullable Launch callLaunch) {
         final Kernel kernel = createKernel(new KernelNode("df/" + this.nextKernelId++ + ": " + function.getClass().getSimpleName(),
-                BODY_PARAMETERS, 1));
+                FloatType.TOP, null, BODY_PARAMETERS, 1));
         final int value = mapFunction(function, new IdentityHashMap<>(), kernelCoordinates(kernel, callLaunch));
         finishKernel(kernel, value);
         return kernel.descriptor();
@@ -202,6 +210,10 @@ public class AstToIR {
                     mapBinary(binary, mapped, coordinates);
             case UnaryOperationDensityFunction unary ->
                     mapUnary(unary, mapped, coordinates);
+            case RoundingDensityFunction rounding ->
+                    mapRounding(rounding, mapped, coordinates);
+            case PowerDensityFunction power ->
+                    mapPower(power, mapped, coordinates);
             case ClampDensityFunction clamp ->
                     mapClamp(clamp, mapped, coordinates);
             case GradientDensityFunction gradient ->
@@ -257,9 +269,9 @@ public class AstToIR {
         final DistanceMetric metric = function.metric();
         return switch (metric) {
             case EUCLIDEAN, EUCLIDEAN_SQUARED -> {
-                final int squareX = addNode(MulFPNode.MUL_F, deltaX, deltaX);
-                final int squareY = addNode(MulFPNode.MUL_F, deltaY, deltaY);
-                final int squareZ = addNode(MulFPNode.MUL_F, deltaZ, deltaZ);
+                final int squareX = squareFloat(deltaX);
+                final int squareY = squareFloat(deltaY);
+                final int squareZ = squareFloat(deltaZ);
                 final int squaredDistance = addNode(AddFPNode.ADD_F, addNode(AddFPNode.ADD_F, squareX, squareY), squareZ);
                 yield metric == DistanceMetric.EUCLIDEAN ? addNode(SqrtFPNode.SQRT_F, squaredDistance) : squaredDistance;
             }
@@ -388,11 +400,78 @@ public class AstToIR {
     private int mapUnary(UnaryOperationDensityFunction unary, Map<DensityFunction, Integer> mapped, Coordinates coordinates) {
         final int input = mapFunction(unary.input(), mapped, coordinates);
         return switch (unary.type()) {
-            case SQUARE -> addNode(MulFPNode.MUL_F, input, input);
-            case CUBE -> addNode(MulFPNode.MUL_F, addNode(MulFPNode.MUL_F, input, input), input);
-            default -> throw new UnsupportedOperationException(
-                    "Unsupported unary operation: " + unary.type());
+            case ABS -> addNode(AbsFPNode.ABS_F, input);
+            case SQUARE -> squareFloat(input);
+            case CUBE -> cubeFloat(input);
+            case SQRT -> addNode(SqrtFPNode.SQRT_F, input);
+            case HALF_NEGATIVE -> addNode(new ScaleNegativeFPNode(0.5F), FloatType.TOP, input);
+            case QUARTER_NEGATIVE -> addNode(new ScaleNegativeFPNode(0.25F), FloatType.TOP, input);
+            case RECIPROCAL -> reciprocalFloat(input);
+            case NEGATE -> addNode(NegateFPNode.NEGATE_F, input);
+            case SQUEEZE -> addNode(SqueezeFPNode.SQUEEZE, FloatType.TOP, clampFloat(input, -1.0F, 1.0F));
+            case LOG -> addNode(LogFPNode.LOG_F, input);
+            case SIGN -> addNode(SigNumFPNode.SIGNUM_F, input);
         };
+    }
+
+    private int mapRounding(RoundingDensityFunction function, Map<DensityFunction, Integer> mapped, Coordinates coordinates) {
+        final RoundFPNode operation = switch (function.type()) {
+            case FLOOR -> RoundFPNode.FLOOR_F;
+            case ROUND -> RoundFPNode.ROUND_JAVA_F;
+            case CEIL -> RoundFPNode.CEIL_F;
+            case TRUNCATE -> RoundFPNode.TRUNCATE_F;
+        };
+        final int input = mapFunction(function.input(), mapped, coordinates);
+        if (function.multiple() instanceof ConstantDensityFunction(float multiple)) {
+            if (multiple == 0.0F) return input;
+            if (multiple == 1.0F) return addNode(operation, input);
+        }
+
+        final int multiple = mapFunction(function.multiple(), mapped, coordinates);
+        final int quotient = addNode(DivFPNode.DIV_F, input, multiple);
+        final int scaled = addNode(MulFPNode.MUL_F, addNode(operation, quotient), multiple);
+        final int zero = addNode(new FloatConstantNode(0.0F));
+        final int isZero = addNode(TestFPNode.MIN_INCLUSIVE_MAX_INCLUSIVE, multiple, zero, zero);
+        return addNode(SelectNode.SELECT, FloatType.TOP, isZero, input, scaled);
+    }
+
+    private int mapPower(PowerDensityFunction function, Map<DensityFunction, Integer> mapped, Coordinates coordinates) {
+        final int base = mapFunction(function.base(), mapped, coordinates);
+        // Vanilla gives a literal base precedence over exponent specialization.
+        if (!(function.base() instanceof ConstantDensityFunction)
+                && function.exponent() instanceof ConstantDensityFunction(float exponent)) {
+            final float magnitude = Math.abs(exponent);
+            final int specialized;
+            if (magnitude == 0.5F) {
+                specialized = addNode(SqrtFPNode.SQRT_F, base);
+            } else if (magnitude == 1.0F) {
+                specialized = base;
+            } else if (magnitude == 2.0F) {
+                specialized = squareFloat(base);
+            } else if (magnitude == 3.0F) {
+                specialized = cubeFloat(base);
+            } else {
+                specialized = -1;
+            }
+            if (specialized >= 0) {
+                return exponent < 0.0F ? reciprocalFloat(specialized) : specialized;
+            }
+        }
+
+        final int exponent = mapFunction(function.exponent(), mapped, coordinates);
+        return addNode(PowerFPNode.POWER, FloatType.TOP, base, exponent);
+    }
+
+    private int squareFloat(int input) {
+        return addNode(MulFPNode.MUL_F, input, input);
+    }
+
+    private int cubeFloat(int input) {
+        return addNode(MulFPNode.MUL_F, squareFloat(input), input);
+    }
+
+    private int reciprocalFloat(int input) {
+        return addNode(DivFPNode.DIV_F, addNode(new FloatConstantNode(1.0F)), input);
     }
 
     private int mapClamp(ClampDensityFunction clamp, Map<DensityFunction, Integer> mapped, Coordinates coordinates) {
@@ -607,7 +686,7 @@ public class AstToIR {
     }
 
     private int invoke(int callee, int volume, Point workItem) {
-        final int invoke = addNode(KernelInvokeNode.INVOKE, volume, workItem.x(), workItem.y(), workItem.z());
+        final int invoke = addNode(KernelInvokeNode.INVOKE, FloatType.TOP, volume, workItem.x(), workItem.y(), workItem.z());
         graph.getMemory().appendEdge(callee, invoke);
         return invoke;
     }
@@ -621,7 +700,11 @@ public class AstToIR {
     }
 
     private int addNode(IrNode node, int... valueOperands) {
-        final int id = graph.addNode(node);
+        return addNode(node, node.initialType(), valueOperands);
+    }
+
+    private int addNode(IrNode node, IrType initialType, int... valueOperands) {
+        final int id = graph.addNode(node, initialType);
         for (final int operand : valueOperands) {
             graph.getValue().appendEdge(operand, id);
         }

@@ -17,8 +17,8 @@ import com.ishland.flowsched.util.Assertions;
 /// General power operation corresponding to PowerDensityFunction.
 /// Value operands are [base, exponent], both f32 or both f64. The f32 result
 /// is (float) Math.pow(base, exponent), matching vanilla's general sampler;
-/// the f64 result is Math.pow(base, exponent). Literal-exponent sampler
-/// specializations are a separate lowering decision. Unary SQUARE/CUBE use
+/// the f64 result is Math.pow(base, exponent). AstToIR handles Vanilla's
+/// literal-exponent specializations before creating this node. Unary SQUARE/CUBE use
 /// PowNFPNode instead, preserving multiplication in the operand's precision.
 public enum PowerFPNode implements HIRNode, FPBinaryOp {
 

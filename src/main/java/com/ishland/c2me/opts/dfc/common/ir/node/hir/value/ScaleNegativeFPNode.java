@@ -20,10 +20,6 @@ import com.ishland.flowsched.util.Assertions;
 /// x > 0 ? x : x * negativeFactor, including the multiplication path for zero.
 public record ScaleNegativeFPNode(double negativeFactor) implements HIRNode, FPUnaryOp {
 
-    public double getNegativeFactor() {
-        return negativeFactor;
-    }
-
     @Override
     public void lowerToMid(IrGraph graph, int id, Canonicalizer canonicalizer) {
         // TODO: compare against zero and select the original or scaled value.

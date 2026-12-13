@@ -126,7 +126,12 @@ public class IrGraph {
     }
 
     public int addNode(IrNode node) {
-        final int id = allocate(new NodeState(node, node.initialType()));
+        return addNode(node, node.initialType());
+    }
+
+    /// Adds a node whose initial type is known by the caller.
+    public int addNode(IrNode node, IrType initialType) {
+        final int id = allocate(new NodeState(node, initialType));
         if (constantPool != -1 && isPooledConstant(node)) {
             memory.appendEdge(constantPool, id);
         }
