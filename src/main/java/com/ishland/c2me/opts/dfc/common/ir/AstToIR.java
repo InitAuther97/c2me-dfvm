@@ -19,6 +19,7 @@ import com.ishland.c2me.opts.dfc.common.ir.node.hir.value.TestINode;
 import com.ishland.c2me.opts.dfc.common.ir.node.mir.value.constant.DoubleConstantNode;
 import com.ishland.c2me.opts.dfc.common.ir.node.mir.value.constant.FloatConstantNode;
 import com.ishland.c2me.opts.dfc.common.ir.node.mir.value.constant.IntConstantNode;
+import com.ishland.c2me.opts.dfc.common.ir.node.mir.value.operator.AbsFPNode;
 import com.ishland.c2me.opts.dfc.common.ir.node.mir.value.operator.AddFPNode;
 import com.ishland.c2me.opts.dfc.common.ir.node.mir.value.operator.AddINode;
 import com.ishland.c2me.opts.dfc.common.ir.node.mir.value.operator.DivFPNode;
@@ -32,6 +33,7 @@ import com.ishland.c2me.opts.dfc.common.ir.node.mir.value.operator.ModINode;
 import com.ishland.c2me.opts.dfc.common.ir.node.mir.value.operator.MulFPNode;
 import com.ishland.c2me.opts.dfc.common.ir.node.mir.value.operator.MulINode;
 import com.ishland.c2me.opts.dfc.common.ir.node.mir.value.operator.RoundFPNode;
+import com.ishland.c2me.opts.dfc.common.ir.node.mir.value.operator.SqrtFPNode;
 import com.ishland.c2me.opts.dfc.common.ir.node.mir.value.operator.SubFPNode;
 import com.ishland.c2me.opts.dfc.common.ir.node.mir.value.operator.SubINode;
 import com.ishland.c2me.opts.dfc.common.ir.node.mir.value.operator.cond.SelectNode;
@@ -43,6 +45,7 @@ import com.ishland.c2me.opts.dfc.common.ir.type.mir.FloatType;
 import com.ishland.c2me.opts.dfc.common.ir.type.mir.IntegerType;
 import it.unimi.dsi.fastutil.floats.FloatList;
 import net.minecraft.util.math.Direction;
+import net.minecraft.util.math.DistanceMetric;
 import net.minecraft.util.math.noise.BlendedNoiseSampler;
 import net.minecraft.world.gen.densityfunction.BinaryOperationDensityFunction;
 import net.minecraft.world.gen.densityfunction.CacheDensityFunction;
@@ -50,6 +53,7 @@ import net.minecraft.world.gen.densityfunction.ClampDensityFunction;
 import net.minecraft.world.gen.densityfunction.ConstantDensityFunction;
 import net.minecraft.world.gen.densityfunction.DensityFunction;
 import net.minecraft.world.gen.densityfunction.DensityFunctionTypes;
+import net.minecraft.world.gen.densityfunction.DistanceToPointDensityFunction;
 import net.minecraft.world.gen.densityfunction.FindTopSurfaceDensityFunction;
 import net.minecraft.world.gen.densityfunction.GradientDensityFunction;
 import net.minecraft.world.gen.densityfunction.IntervalSelectDensityFunction;
@@ -202,6 +206,8 @@ public class AstToIR {
                     mapClamp(clamp, mapped, coordinates);
             case GradientDensityFunction gradient ->
                     mapGradient(gradient, coordinates);
+            case DistanceToPointDensityFunction distance ->
+                    mapDistanceToPoint(distance, coordinates.position());
             case NoiseDensityFunction noise ->
                     mapNoise(noise, mapped, coordinates);
             case OffsetDensityFunction offset ->
@@ -240,6 +246,36 @@ public class AstToIR {
             case MIN -> addNode(MinFPNode.MIN_F, left, right);
             case MAX -> addNode(MaxFPNode.MAX_F, left, right);
         };
+    }
+
+    private int mapDistanceToPoint(DistanceToPointDensityFunction function, Point position) {
+        final var point = function.point();
+        final int deltaX = distanceDelta(point.getX(), position.x());
+        final int deltaY = distanceDelta(point.getY(), position.y());
+        final int deltaZ = distanceDelta(point.getZ(), position.z());
+
+        final DistanceMetric metric = function.metric();
+        return switch (metric) {
+            case EUCLIDEAN, EUCLIDEAN_SQUARED -> {
+                final int squareX = addNode(MulFPNode.MUL_F, deltaX, deltaX);
+                final int squareY = addNode(MulFPNode.MUL_F, deltaY, deltaY);
+                final int squareZ = addNode(MulFPNode.MUL_F, deltaZ, deltaZ);
+                final int squaredDistance = addNode(AddFPNode.ADD_F, addNode(AddFPNode.ADD_F, squareX, squareY), squareZ);
+                yield metric == DistanceMetric.EUCLIDEAN ? addNode(SqrtFPNode.SQRT_F, squaredDistance) : squaredDistance;
+            }
+            case MANHATTAN, CHEBYSHEV -> {
+                final int absX = addNode(AbsFPNode.ABS_F, deltaX);
+                final int absY = addNode(AbsFPNode.ABS_F, deltaY);
+                final int absZ = addNode(AbsFPNode.ABS_F, deltaZ);
+                final IrNode combine = metric == DistanceMetric.MANHATTAN ? AddFPNode.ADD_F : MaxFPNode.MAX_F;
+                yield addNode(combine, addNode(combine, absX, absY), absZ);
+            }
+        };
+    }
+
+    private int distanceDelta(int target, int coordinate) {
+        // Vanilla subtracts the integer coordinates before converting the delta to f32.
+        return addNode(FPConvertNode.I2F, addNode(SubINode.SUB_I, addNode(new IntConstantNode(target)), coordinate));
     }
 
     private int mapNoise(NoiseDensityFunction function, Map<DensityFunction, Integer> mapped, Coordinates coordinates) {
