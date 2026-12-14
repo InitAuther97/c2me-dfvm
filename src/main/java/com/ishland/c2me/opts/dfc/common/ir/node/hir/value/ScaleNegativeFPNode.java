@@ -77,7 +77,17 @@ public record ScaleNegativeFPNode(double negativeFactor) implements HIRNode, FPU
 
     @Override
     public boolean optimize(IrGraph graph, int id, Canonicalizer canonicalizer, GraphContext ctx) {
-        return false;
+        final int inputId = IrNode.data(graph, id, 0);
+        final IrType input = TypeUtil.getValueType(graph, inputId);
+        if (!input.isDetermined()) return false;
+        final boolean nonnegative = switch (input) {
+            case FloatType type -> type.min() >= 0.0f;
+            case DoubleType type -> type.min() >= 0.0;
+            default -> false;
+        };
+        if (!nonnegative) return false;
+        IrNode.transferDownstream(graph.getValue(), id, inputId, canonicalizer);
+        return true;
     }
 
     @Override
