@@ -93,7 +93,7 @@ public enum LerpNode implements HIRNode {
                 || !alpha.isDetermined()) {
             return false;
         }
-        if (exact && alpha.min() == 1.0f && alpha.max() == 1.0f) return true;
+        if (exact && alpha.isConstant() && alpha.min() == 1.0f) return true;
         if (!Float.isFinite(alpha.min()) || !Float.isFinite(alpha.max())) return false;
         if (!(TypeUtil.getValueType(graph, start) instanceof FloatType value)
                 || !value.isDetermined()

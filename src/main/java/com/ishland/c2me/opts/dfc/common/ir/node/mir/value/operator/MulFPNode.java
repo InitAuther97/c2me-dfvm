@@ -73,8 +73,8 @@ public enum MulFPNode implements ValueOpNode, FPBinaryOp {
 
     private boolean isConstant(IrType type, double constant) {
         return switch (type) {
-            case FloatType value -> this == MUL_F && value.min() == constant && value.max() == constant;
-            case DoubleType value -> this == MUL_D && value.min() == constant && value.max() == constant;
+            case FloatType value -> this == MUL_F && value.isConstant() && value.min() == constant;
+            case DoubleType value -> this == MUL_D && value.isConstant() && value.min() == constant;
             default -> false;
         };
     }
