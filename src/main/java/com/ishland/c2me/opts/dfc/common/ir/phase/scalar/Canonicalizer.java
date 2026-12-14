@@ -116,26 +116,23 @@ public class Canonicalizer implements Runnable {
                     deadCodeElim(graph, id, workQueue2);
                     continue;
                 }
-                // Step.1: compute type
                 final var type = node.compute(graph, id, context);
-                if (type != null && !Objects.equals(type, state.type())) {
-                    // Type changed. Propagate information to users.
+                final boolean typeChanged = type != null && !Objects.equals(type, state.type());
+                if (typeChanged) {
                     graph.replaceNode(id, new NodeState(node, type));
-                    addDownstream(graph, workQueue2, id);
-                    continue;
                 }
-                // Try to do optimization
-                if (!node.optimize(graph, id, this, context)) {
-                    continue;
-                }
-                // Fast path: node is already dead
-                if (graph.isOrphan(id) && !isStructuralAnchor(node)) {
+
+                final boolean optimized = node.optimize(graph, id, this, context);
+                if (optimized && graph.isOrphan(id) && !isStructuralAnchor(node)) {
                     deadCodeElim(graph, id, workQueue2);
                     continue;
                 }
-                // Node changed. Propagate information to neighbors.
-                addDownstream(graph, workQueue2, id);
-                addUpstream(graph, workQueue2, id);
+                if (typeChanged || optimized) {
+                    addDownstream(graph, workQueue2, id);
+                }
+                if (optimized) {
+                    addUpstream(graph, workQueue2, id);
+                }
             }
             workQueue.clear();
         } while (!workQueue2.isEmpty());
