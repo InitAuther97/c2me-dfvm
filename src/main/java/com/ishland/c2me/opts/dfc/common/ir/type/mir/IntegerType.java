@@ -67,6 +67,7 @@ public class IntegerType extends NumericType {
         return TOP;
     }
 
+    @Override
     public boolean isConstant() {
         return this.min == this.max;
     }

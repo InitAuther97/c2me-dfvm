@@ -69,4 +69,9 @@ public class FloatType extends NumericType {
     public IrType top() {
         return TOP;
     }
+
+    @Override
+    public boolean isConstant() {
+        return min == max;
+    }
 }
