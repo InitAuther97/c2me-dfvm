@@ -444,8 +444,6 @@ public class AstToIR {
             final int specialized;
             if (magnitude == 0.5F) {
                 specialized = addNode(SqrtFPNode.SQRT_F, base);
-            } else if (magnitude == 1.0F) {
-                specialized = base;
             } else if (magnitude == 2.0F) {
                 specialized = squareFloat(base);
             } else if (magnitude == 3.0F) {
@@ -458,8 +456,9 @@ public class AstToIR {
             }
         }
 
+        // POWER_F's peephole handles the equivalent f32 cases for +1 and -1.
         final int exponent = mapFunction(function.exponent(), mapped, coordinates);
-        return addNode(PowerFPNode.POWER, FloatType.TOP, base, exponent);
+        return addNode(PowerFPNode.POWER_F, base, exponent);
     }
 
     private int squareFloat(int input) {
