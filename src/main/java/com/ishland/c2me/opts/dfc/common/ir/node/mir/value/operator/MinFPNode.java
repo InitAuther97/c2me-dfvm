@@ -3,6 +3,7 @@ package com.ishland.c2me.opts.dfc.common.ir.node.mir.value.operator;
 import com.ishland.c2me.opts.dfc.common.ir.GraphContext;
 import com.ishland.c2me.opts.dfc.common.ir.export.GraphBuilder;
 import com.ishland.c2me.opts.dfc.common.ir.graph.IrGraph;
+import com.ishland.c2me.opts.dfc.common.ir.node.IrNode;
 import com.ishland.c2me.opts.dfc.common.ir.node.mir.value.ValueOpNode;
 import com.ishland.c2me.opts.dfc.common.ir.phase.scalar.Canonicalizer;
 import com.ishland.c2me.opts.dfc.common.ir.type.mir.DoubleType;
@@ -12,6 +13,7 @@ import com.ishland.c2me.opts.dfc.common.ir.type.util.DoubleUtil;
 import com.ishland.c2me.opts.dfc.common.ir.type.util.FloatUtil;
 import com.ishland.c2me.opts.dfc.common.ir.type.util.TypeUtil;
 
+/// Selects the right value only when it is strictly less than the left value.
 public enum MinFPNode implements ValueOpNode, FPBinaryOp {
     MIN_F, MIN_D;
 
@@ -25,16 +27,32 @@ public enum MinFPNode implements ValueOpNode, FPBinaryOp {
         final var operands = graph.getValue().getOperands(id);
         final var first = TypeUtil.getValueType(graph, operands.getInt(0));
         final var second = TypeUtil.getValueType(graph, operands.getInt(1));
-        if (this == MIN_D) {
-            return DoubleUtil.min((DoubleType) first, (DoubleType) second);
-        } else {
-            return FloatUtil.min((FloatType) first, (FloatType) second);
-        }
+        if (!first.isDetermined() || !second.isDetermined()) return initialType();
+        final IrType ordered = this == MIN_D
+                ? DoubleUtil.min((DoubleType) first, (DoubleType) second)
+                : FloatUtil.min((FloatType) first, (FloatType) second);
+        // An unordered comparison can leave any numeric value from the first operand.
+        return TypeUtil.isKnownNonNaN(graph, operands.getInt(1)) ? ordered : ordered.meet(first);
     }
 
     @Override
     public boolean optimize(IrGraph graph, int id, Canonicalizer canonicalizer, GraphContext ctx) {
-        return false;
+        final var operands = graph.getValue().getOperands(id);
+        final int left = operands.getInt(0);
+        final int right = operands.getInt(1);
+        final var first = TypeUtil.getValueType(graph, left);
+        final var second = TypeUtil.getValueType(graph, right);
+        final int selected;
+        if (TypeUtil.isStrictlyBelow(first, second)) {
+            selected = left;
+        } else if (TypeUtil.isStrictlyBelow(second, first) && TypeUtil.isKnownNonNaN(graph, left)
+                && TypeUtil.isKnownNonNaN(graph, right)) {
+            selected = right;
+        } else {
+            return false;
+        }
+        IrNode.transferDownstream(graph.getValue(), id, selected, canonicalizer);
+        return true;
     }
 
     @Override
@@ -49,11 +67,11 @@ public enum MinFPNode implements ValueOpNode, FPBinaryOp {
 
     @Override
     public float evaluate32(float left, float right) {
-        return Math.min(left, right);
+        return right < left ? right : left;
     }
 
     @Override
     public double evaluate64(double left, double right) {
-        return Math.min(left, right);
+        return right < left ? right : left;
     }
 }

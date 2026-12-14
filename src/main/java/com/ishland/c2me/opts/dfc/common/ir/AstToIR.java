@@ -248,16 +248,36 @@ public class AstToIR {
     }
 
     private int mapBinary(BinaryOperationDensityFunction binary, Map<DensityFunction, Integer> mapped, Coordinates coordinates) {
+        final var type = binary.type();
+        if (type == BinaryOperationDensityFunction.Type.MIN || type == BinaryOperationDensityFunction.Type.MAX) {
+            // Vanilla compiles disjoint ranges to the selected sampler.
+            final boolean min = type == BinaryOperationDensityFunction.Type.MIN;
+            final var leftRange = binary.left().getRange();
+            final var rightRange = binary.right().getRange();
+            if (min ? leftRange.getMax() < rightRange.getMin() : leftRange.getMin() > rightRange.getMax()) {
+                return mapFunction(binary.left(), mapped, coordinates);
+            }
+            if (min ? rightRange.getMax() < leftRange.getMin() : rightRange.getMin() > leftRange.getMax()) {
+                return mapFunction(binary.right(), mapped, coordinates);
+            }
+        }
+
         final int left = mapFunction(binary.left(), mapped, coordinates);
+        if (type == BinaryOperationDensityFunction.Type.DIV
+                && !(binary.left() instanceof ConstantDensityFunction)
+                && binary.right() instanceof ConstantDensityFunction(float divisor)) {
+            return addNode(MulFPNode.MUL_F, left, addNode(new FloatConstantNode(1.0F / divisor)));
+        }
         final int right = mapFunction(binary.right(), mapped, coordinates);
-        return switch (binary.type()) {
-            case ADD -> addNode(AddFPNode.ADD_F, left, right);
-            case SUB -> addNode(SubFPNode.SUB_F, left, right);
-            case MUL -> addNode(MulFPNode.MUL_F, left, right);
-            case DIV -> addNode(DivFPNode.DIV_F, left, right);
-            case MIN -> addNode(MinFPNode.MIN_F, left, right);
-            case MAX -> addNode(MaxFPNode.MAX_F, left, right);
+        final var node = switch (type) {
+            case ADD -> AddFPNode.ADD_F;
+            case SUB -> SubFPNode.SUB_F;
+            case MUL -> MulFPNode.MUL_F;
+            case DIV -> DivFPNode.DIV_F;
+            case MIN -> MinFPNode.MIN_F;
+            case MAX -> MaxFPNode.MAX_F;
         };
+        return addNode(node, left, right);
     }
 
     private int mapDistanceToPoint(DistanceToPointDensityFunction function, Point position) {
