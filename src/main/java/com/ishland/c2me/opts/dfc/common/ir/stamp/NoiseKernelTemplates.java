@@ -2,54 +2,50 @@ package com.ishland.c2me.opts.dfc.common.ir.stamp;
 
 import com.ishland.c2me.opts.dfc.common.ir.node.hir.kernel.KernelNode;
 import com.ishland.c2me.opts.dfc.common.ir.type.mir.DoubleType;
-import net.minecraft.registry.entry.RegistryEntry;
-import net.minecraft.util.math.noise.BlendedNoiseSampler;
-import net.minecraft.util.math.noise.FractalNoiseParameters;
+import it.unimi.dsi.fastutil.ints.IntImmutableList;
+import net.minecraft.util.math.noise.LatticedNoiseSampler;
+import net.minecraft.util.math.noise.LegacyPerlinNoiseSampler;
+import net.minecraft.util.math.noise.PerlinNoiseSampler;
+import net.minecraft.util.math.noise.SimplexNoiseSampler;
 
+import java.nio.ByteBuffer;
+import java.nio.ByteOrder;
 import java.util.List;
 import java.util.stream.IntStream;
 
 public final class NoiseKernelTemplates {
 
-    /// Takes unscaled f64 coordinates. The source and two scales are bound.
-    private static final ForeignKernelStamp.Template UNSHIFTED_NOISE = noiseTemplate(3);
-
-    /// Samples the same fractal noise at coordinates already scaled and shifted in f64.
-    private static final ForeignKernelStamp.Template SHIFTED_NOISE = noiseTemplate(1);
+    private static final ForeignKernelStamp.Template LATTICE = noiseTemplate(1);
+    private static final ForeignKernelStamp.Template LEGACY_PERLIN = noiseTemplate(2);
 
     private NoiseKernelTemplates() {
     }
 
     private static ForeignKernelStamp.Template noiseTemplate(int constants) {
         final var parameters = KernelNode.launchParameterTypes(List.of(DoubleType.ALL, DoubleType.ALL, DoubleType.ALL));
-        // This scalar target takes the sample coordinates and bound constants.
+        // Slot 0 describes the fill. Targets take scaled coordinates and bound constants.
         final int[] permutation = IntStream.range(1, parameters.size() + constants).toArray();
         return new ForeignKernelStamp.Template(ForeignKernelStamp.Kind.C_FUNCTION, parameters, constants, permutation);
     }
 
-    public static ForeignKernelStamp bindUnshiftedNoise(
-            RegistryEntry<FractalNoiseParameters> noise, double xzScale, double yScale) {
-        return bindUnshiftedSource(noise, xzScale, yScale);
+    public static ForeignKernelStamp bind(LatticedNoiseSampler sampler) {
+        final LatticeData data = LatticeData.pack(sampler);
+        return switch (sampler) {
+            // Legacy Perlin extends Perlin and additionally adjusts Y using offsetScale.
+            case LegacyPerlinNoiseSampler legacy -> LEGACY_PERLIN.build("legacy_perlin_noise", List.of(data, legacy.offsetScale));
+            case PerlinNoiseSampler ignored -> LATTICE.build("perlin_noise", List.of(data));
+            case SimplexNoiseSampler ignored -> LATTICE.build("simplex_noise", List.of(data));
+            default -> throw new UnsupportedOperationException("Unsupported lattice sampler: " + sampler.getClass().getName());
+        };
     }
 
-    public static ForeignKernelStamp bindShiftedNoise(RegistryEntry<FractalNoiseParameters> noise) {
-        return SHIFTED_NOISE.build("shifted_noise", List.of(noise));
-    }
-
-    public static ForeignKernelStamp bindBlendedComponent(
-            BlendedNoiseSampler settings, BlendedComponent component, double xzScale, double yScale) {
-        return bindUnshiftedSource(new BlendedNoiseSource(settings, component), xzScale, yScale);
-    }
-
-    private static ForeignKernelStamp bindUnshiftedSource(Object source, double xzScale, double yScale) {
-        return UNSHIFTED_NOISE.build("unshifted_noise", List.of(source, xzScale, yScale));
-    }
-
-    /// Selects one component from a shared BlendedNoise initialized from the terrain RNG.
-    public record BlendedNoiseSource(BlendedNoiseSampler settings, BlendedComponent component) {
-    }
-
-    public enum BlendedComponent {
-        MIN_LIMIT, MAX_LIMIT, MAIN
+    /// Immutable snapshot for structural stamp equality. Permutation byte i
+    /// occupies bits 8*(i % 4) through 8*(i % 4)+7 of word i / 4.
+    public record LatticeData(double originX, double originY, double originZ, IntImmutableList permutation) {
+        private static LatticeData pack(LatticedNoiseSampler sampler) {
+            final int[] words = new int[256 / Integer.BYTES];
+            ByteBuffer.wrap(sampler.permutation).order(ByteOrder.LITTLE_ENDIAN).asIntBuffer().get(words);
+            return new LatticeData(sampler.originX, sampler.originY, sampler.originZ, new IntImmutableList(words));
+        }
     }
 }

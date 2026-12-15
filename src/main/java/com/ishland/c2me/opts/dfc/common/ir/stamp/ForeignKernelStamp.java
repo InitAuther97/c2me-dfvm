@@ -5,9 +5,7 @@ import com.ishland.c2me.opts.dfc.common.ir.node.hir.kernel.KernelNode;
 import com.ishland.c2me.opts.dfc.common.ir.type.IrType;
 import com.ishland.flowsched.util.Assertions;
 
-import java.util.ArrayList;
 import java.util.Arrays;
-import java.util.Collections;
 import java.util.List;
 import java.util.Objects;
 
@@ -18,7 +16,7 @@ import java.util.Objects;
 ///
 /// `runtimeParameters` lists the types of the arguments supplied by each call.
 /// The constants are compile-time arguments baked into the descriptor, such as
-/// the xzScale, yScale and noise parameter table of a noise kernel.
+/// the packed lattice data and Y adjustment scale of a legacy Perlin kernel.
 /// The foreign target receives the sources `[runtimeArguments...,
 /// constants...]` arranged by `argumentPermutation`: `argumentPermutation[j]`
 /// is the source feeding the foreign function's parameter `j`.

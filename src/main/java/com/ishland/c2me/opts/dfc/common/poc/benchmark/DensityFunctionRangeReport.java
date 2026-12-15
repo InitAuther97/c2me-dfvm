@@ -24,12 +24,13 @@ final class DensityFunctionRangeReport {
     }
 
     static void log(ServerWorld world, String names) {
+        final var compileContext = world.getChunkManager().getNoiseConfig().cache.context;
         for (String name : names.split(",", -1)) {
-            logRange(world, name.strip());
+            logRange(world, name.strip(), compileContext);
         }
     }
 
-    private static void logRange(ServerWorld world, String name) {
+    private static void logRange(ServerWorld world, String name, DensityFunction.CompileContext compileContext) {
         final Identifier id = Identifier.tryParse(name);
         if (name.isBlank() || id == null) {
             LOGGER.warn("Invalid density function identifier '{}' in {}", name, PROPERTY);
@@ -47,7 +48,7 @@ final class DensityFunctionRangeReport {
             LOGGER.warn("Failed to read Vanilla range of Overworld density function " + id, e);
         }
         try {
-            final IrType type = inferType(function);
+            final IrType type = inferType(function, compileContext);
             if (type instanceof FloatType range && range.isDetermined()) {
                 LOGGER.info("Overworld density function {} HIR range [{}, {}]", id, range.min(), range.max());
             } else {
@@ -60,8 +61,8 @@ final class DensityFunctionRangeReport {
         }
     }
 
-    private static IrType inferType(DensityFunction function) {
-        final var context = AstToIR.lower(function);
+    private static IrType inferType(DensityFunction function, DensityFunction.CompileContext compileContext) {
+        final var context = AstToIR.lower(function, compileContext);
         final var graph = context.getIrGraph();
 
         final var canonicalizer = new Canonicalizer(context);
