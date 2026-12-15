@@ -16,6 +16,7 @@ import com.ishland.c2me.opts.dfc.common.ir.node.hir.kernel.PackedVolumeNode;
 import com.ishland.c2me.opts.dfc.common.ir.node.hir.kernel.UnpackVolumeNode;
 import com.ishland.c2me.opts.dfc.common.ir.node.hir.spline.SplineEntry;
 import com.ishland.c2me.opts.dfc.common.ir.node.hir.spline.SplineNode;
+import com.ishland.c2me.opts.dfc.common.ir.node.hir.value.BeardifierNode;
 import com.ishland.c2me.opts.dfc.common.ir.node.hir.value.LerpNode;
 import com.ishland.c2me.opts.dfc.common.ir.node.hir.value.PowerFPNode;
 import com.ishland.c2me.opts.dfc.common.ir.node.hir.value.ScaleNegativeFPNode;
@@ -61,6 +62,8 @@ import net.minecraft.util.math.noise.CompositeNoiseSampler;
 import net.minecraft.util.math.noise.LatticedNoiseSampler;
 import net.minecraft.util.math.noise.NoiseSampler;
 import net.minecraft.world.gen.densityfunction.BinaryOperationDensityFunction;
+import net.minecraft.world.gen.densityfunction.BlendDensityDensityFunction;
+import net.minecraft.world.gen.densityfunction.BlendDensityFunction;
 import net.minecraft.world.gen.densityfunction.CacheDensityFunction;
 import net.minecraft.world.gen.densityfunction.ClampDensityFunction;
 import net.minecraft.world.gen.densityfunction.ConstantDensityFunction;
@@ -266,6 +269,11 @@ public class AstToIR {
                     mapOffsetNoise(offset, coordinates);
             case BlendedNoiseSampler blendedNoise ->
                     mapBlendedNoise(blendedNoise, coordinates);
+            case BlendDensityFunction blend ->
+                    mapBlend(blend, coordinates);
+            // With an absent or empty blender, fill leaves the input unchanged.
+            case BlendDensityDensityFunction blend ->
+                    mapFunction(blend.input(), mapped, coordinates);
             case IntervalSelectDensityFunction intervalSelect ->
                     mapIntervalSelect(intervalSelect, mapped, coordinates);
             case RangeChoiceDensityFunction rangeChoice ->
@@ -412,6 +420,18 @@ public class AstToIR {
         };
         final int result = mapUnshiftedNoise(noise, packVolume(launch), widenCoordinates(position), 0.25, yScale, 1.0f);
         return addNode(MulFPNode.MUL_F, result, addNode(new FloatConstantNode(4.0f)));
+    }
+
+    /// Assume the fallback alpha and offset. Structure weights still depend on the fill.
+    private int mapBlend(BlendDensityFunction function, Coordinates coordinates) {
+        return switch (function) {
+            case BLEND_ALPHA -> addNode(new FloatConstantNode(1.0f));
+            case BLEND_OFFSET -> addNode(new FloatConstantNode(0.0f));
+            case BEARDIFIER -> {
+                final Point offset = coordinates.offset();
+                yield addNode(BeardifierNode.BEARDIFIER, packVolume(coordinates.launch()), offset.x(), offset.y(), offset.z());
+            }
+        };
     }
 
     private int mapBlendedNoise(BlendedNoiseSampler function, Coordinates coordinates) {

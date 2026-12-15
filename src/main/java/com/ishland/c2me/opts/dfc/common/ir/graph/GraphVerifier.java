@@ -19,6 +19,7 @@ import com.ishland.c2me.opts.dfc.common.ir.node.hir.kernel.PackedVolumeNode;
 import com.ishland.c2me.opts.dfc.common.ir.node.hir.kernel.UnpackVolumeNode;
 import com.ishland.c2me.opts.dfc.common.ir.node.hir.spline.SplineEntry;
 import com.ishland.c2me.opts.dfc.common.ir.node.hir.spline.SplineNode;
+import com.ishland.c2me.opts.dfc.common.ir.node.hir.value.BeardifierNode;
 import com.ishland.c2me.opts.dfc.common.ir.node.mir.PathSelectionNode;
 import com.ishland.c2me.opts.dfc.common.ir.node.mir.ProxyNode;
 import com.ishland.c2me.opts.dfc.common.ir.node.mir.memory.MemOpNode;
@@ -218,6 +219,8 @@ public final class GraphVerifier {
                         "CacheNode %d must consume exactly one input value", id);
                 check(graph.getMemory().getOperands(id).isEmpty() && graph.getMemory().getUsages(id).isEmpty(),
                         "CacheNode %d is a value passthrough and must not have memory edges", id);
+            } else if (node instanceof BeardifierNode) {
+                verifyBeardifier(graph, id);
             } else if (node instanceof ISTable table) {
                 verifyIntervalTable(graph, id, table);
             } else if (node instanceof SplineNode || node instanceof SplineEntry) {
@@ -325,6 +328,18 @@ public final class GraphVerifier {
             check(slot >= callee.uniformArgumentCount() || uniformity.isUniform(argument),
                     "Invocation %d argument %d must be uniform for %s", id, slot, callee.name());
         }
+    }
+
+    private static void verifyBeardifier(IrGraph graph, int id) {
+        final IntList operands = graph.getValue().getOperands(id);
+        check(operands.size() == 4 && graph.getNode(operands.getInt(0)) == PackedVolumeNode.PACK,
+                "BeardifierNode %d must consume a packed volume and three offsets", id);
+        for (int slot = 1; slot < operands.size(); slot++) {
+            check(TypeUtil.getValueType(graph, operands.getInt(slot)) instanceof IntegerType,
+                    "BeardifierNode %d offset at slot %d must be i32", id, slot);
+        }
+        check(graph.getMemory().getOperands(id).isEmpty() && graph.getMemory().getUsages(id).isEmpty(),
+                "BeardifierNode %d must have only value edges", id);
     }
 
     private static void verifyVolumeOperation(IrGraph graph, int id, IrNode node) {
