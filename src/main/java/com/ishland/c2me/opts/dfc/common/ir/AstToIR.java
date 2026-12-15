@@ -56,6 +56,7 @@ import it.unimi.dsi.fastutil.floats.FloatList;
 import net.minecraft.util.Identifier;
 import net.minecraft.util.math.Direction;
 import net.minecraft.util.math.DistanceMetric;
+import net.minecraft.util.math.Interval;
 import net.minecraft.util.math.Spline;
 import net.minecraft.util.math.noise.BlendedNoiseSampler;
 import net.minecraft.util.math.noise.CompositeNoiseSampler;
@@ -70,6 +71,7 @@ import net.minecraft.world.gen.densityfunction.ConstantDensityFunction;
 import net.minecraft.world.gen.densityfunction.DensityFunction;
 import net.minecraft.world.gen.densityfunction.DensityFunctionTypes;
 import net.minecraft.world.gen.densityfunction.DistanceToPointDensityFunction;
+import net.minecraft.world.gen.densityfunction.EndOuterIslandsDensityFunction;
 import net.minecraft.world.gen.densityfunction.FindTopSurfaceDensityFunction;
 import net.minecraft.world.gen.densityfunction.GradientDensityFunction;
 import net.minecraft.world.gen.densityfunction.IntervalSelectDensityFunction;
@@ -173,6 +175,7 @@ public class AstToIR {
     private final IrGraph graph;
     private final int group;
     private final Map<LatticedNoiseSampler, Integer> noiseKernels = new IdentityHashMap<>();
+    private int endIslandsKernel = -1;
     private int nextKernelId;
 
     private AstToIR(GraphContext context, DensityFunction.CompileContext compileContext) {
@@ -269,6 +272,8 @@ public class AstToIR {
                     mapOffsetNoise(offset, coordinates);
             case BlendedNoiseSampler blendedNoise ->
                     mapBlendedNoise(blendedNoise, coordinates);
+            case EndOuterIslandsDensityFunction islands ->
+                    mapEndIslands(islands, coordinates);
             case BlendDensityFunction blend ->
                     mapBlend(blend, coordinates);
             // With an absent or empty blender, fill leaves the input unchanged.
@@ -422,6 +427,20 @@ public class AstToIR {
         return addNode(MulFPNode.MUL_F, result, addNode(new FloatConstantNode(4.0f)));
     }
 
+    private int mapEndIslands(EndOuterIslandsDensityFunction function, Coordinates coordinates) {
+        if (endIslandsKernel == -1) {
+            // Let Vanilla initialize the simplex sampler with the world's seed and RNG skip.
+            final var sampler = (EndOuterIslandsDensityFunction.Sampler) function.compile(compileContext);
+            endIslandsKernel = createNoiseKernel(NoiseKernelTemplates.bindEndIslands(sampler.islandNoise()), function.getRange());
+        }
+        // Vanilla fills each Y column with a single density computed at block X/Z.
+        final Launch parent = coordinates.launch();
+        final int zero = addNode(new IntConstantNode(0));
+        final int one = addNode(new IntConstantNode(1));
+        final int volume = packVolume(new Launch(parent.x(), new Axis(zero, one, one), parent.z()));
+        return invoke(endIslandsKernel, volume, coordinates.position().x(), coordinates.position().z());
+    }
+
     /// Assume the fallback alpha and offset. Structure weights still depend on the fill.
     private int mapBlend(BlendDensityFunction function, Coordinates coordinates) {
         return switch (function) {
@@ -508,13 +527,12 @@ public class AstToIR {
         if (!(noise instanceof LatticedNoiseSampler lattice)) {
             throw new UnsupportedOperationException("Unsupported noise sampler: " + noise.getClass().getName());
         }
-        final int callee = noiseKernels.computeIfAbsent(lattice, this::createNoiseKernel);
+        final int callee = noiseKernels.computeIfAbsent(lattice, sampler ->
+                createNoiseKernel(NoiseKernelTemplates.bind(sampler), sampler.getRange()));
         return invoke(callee, volume, position);
     }
 
-    private int createNoiseKernel(LatticedNoiseSampler lattice) {
-        final ForeignKernelStamp stamp = NoiseKernelTemplates.bind(lattice);
-        final var range = lattice.getRange();
+    private int createNoiseKernel(ForeignKernelStamp stamp, Interval range) {
         final FloatType type = range.isNaI() ? FloatType.ALL : FloatType.range(range.getMin(), range.getMax());
         final int callee = graph.addNode(new KernelNode(stamp.target(), type, stamp));
         graph.getMemory().appendEdge(group, callee);
@@ -841,7 +859,11 @@ public class AstToIR {
     }
 
     private int invoke(int callee, int volume, Point workItem) {
-        final int invoke = addNode(KernelInvokeNode.INVOKE, FloatType.TOP, volume, workItem.x(), workItem.y(), workItem.z());
+        return invoke(callee, volume, workItem.x(), workItem.y(), workItem.z());
+    }
+
+    private int invoke(int callee, int... arguments) {
+        final int invoke = addNode(KernelInvokeNode.INVOKE, FloatType.TOP, arguments);
         graph.getMemory().appendEdge(callee, invoke);
         return invoke;
     }

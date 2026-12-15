@@ -1,7 +1,9 @@
 package com.ishland.c2me.opts.dfc.common.ir.stamp;
 
 import com.ishland.c2me.opts.dfc.common.ir.node.hir.kernel.KernelNode;
+import com.ishland.c2me.opts.dfc.common.ir.type.IrType;
 import com.ishland.c2me.opts.dfc.common.ir.type.mir.DoubleType;
+import com.ishland.c2me.opts.dfc.common.ir.type.mir.IntegerType;
 import it.unimi.dsi.fastutil.ints.IntImmutableList;
 import net.minecraft.util.math.noise.LatticedNoiseSampler;
 import net.minecraft.util.math.noise.LegacyPerlinNoiseSampler;
@@ -15,17 +17,24 @@ import java.util.stream.IntStream;
 
 public final class NoiseKernelTemplates {
 
-    private static final ForeignKernelStamp.Template LATTICE = noiseTemplate(1);
-    private static final ForeignKernelStamp.Template LEGACY_PERLIN = noiseTemplate(2);
+    private static final List<IrType> XYZ = List.of(DoubleType.ALL, DoubleType.ALL, DoubleType.ALL);
+    private static final ForeignKernelStamp.Template LATTICE = noiseTemplate(XYZ, 1);
+    private static final ForeignKernelStamp.Template LEGACY_PERLIN = noiseTemplate(XYZ, 2);
+    private static final ForeignKernelStamp.Template END_ISLANDS = noiseTemplate(List.of(IntegerType.BOT, IntegerType.BOT), 1);
 
     private NoiseKernelTemplates() {
     }
 
-    private static ForeignKernelStamp.Template noiseTemplate(int constants) {
-        final var parameters = KernelNode.launchParameterTypes(List.of(DoubleType.ALL, DoubleType.ALL, DoubleType.ALL));
-        // Slot 0 describes the fill. Targets take scaled coordinates and bound constants.
+    private static ForeignKernelStamp.Template noiseTemplate(List<IrType> coordinates, int constants) {
+        final var parameters = KernelNode.launchParameterTypes(coordinates);
+        // Slot 0 describes the fill. Targets take coordinates and bound constants.
         final int[] permutation = IntStream.range(1, parameters.size() + constants).toArray();
         return new ForeignKernelStamp.Template(ForeignKernelStamp.Kind.C_FUNCTION, parameters, constants, permutation);
+    }
+
+    /// Takes i32 block X and Z and returns the final f32 density for the column.
+    public static ForeignKernelStamp bindEndIslands(SimplexNoiseSampler islandNoise) {
+        return END_ISLANDS.build("end_outer_islands", List.of(LatticeData.pack(islandNoise)));
     }
 
     public static ForeignKernelStamp bind(LatticedNoiseSampler sampler) {
