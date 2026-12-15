@@ -9,9 +9,9 @@ import com.ishland.c2me.opts.dfc.common.ir.phase.scalar.Canonicalizer;
 import com.ishland.c2me.opts.dfc.common.ir.type.IrType;
 import com.ishland.c2me.opts.dfc.common.ir.type.mir.FloatType;
 
-/// Value operands: the coordinate followed by one {@link SplineEntry} per
-/// point in ascending location order. Each entry's single value operand
-/// computes that point's y-value at the sample context.
+/// Value operand 0 is the coordinate. Memory operands are {@link SplineEntry}
+/// nodes in ascending location order. Each entry takes its endpoint value
+/// from a literal or a recursively lowered expression in the same kernel.
 public enum SplineNode implements HIRNode {
     SPLINE,
 

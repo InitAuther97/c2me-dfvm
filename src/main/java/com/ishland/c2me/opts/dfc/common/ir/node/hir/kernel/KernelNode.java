@@ -33,6 +33,9 @@ import java.util.List;
 /// Slot 0 is the packed launch volume. The first {@code uniformArgumentCount}
 /// slots are bound once per launch.
 ///
+/// For a named entry, {@code exportId} holds the caller's namespaced identifier
+/// within its group. Generated callees and anonymous entries leave it null.
+///
 /// A foreign kernel (non-null {@code foreign}) has no implementation in the
 /// graph: it owns no {@link KernelRootNode}, and its declared
 /// return type is final. The metadata describes its runtime parameters, its
@@ -43,7 +46,8 @@ public record KernelNode(
         IrType returnType,
         @Nullable ForeignKernelStamp foreign,
         List<IrType> parameterTypes,
-        int uniformArgumentCount
+        int uniformArgumentCount,
+        @Nullable String exportId
 ) implements HIRNode {
 
     public KernelNode {
@@ -57,6 +61,14 @@ public record KernelNode(
         if (foreign != null && !parameterTypes.equals(foreign.runtimeParameters())) {
             throw new IllegalArgumentException("Foreign kernel signature must match its stamp");
         }
+        if (foreign != null && exportId != null) {
+            throw new IllegalArgumentException("Only body kernels can be exported");
+        }
+    }
+
+    public KernelNode(String name, IrType returnType, @Nullable ForeignKernelStamp foreign,
+                      List<IrType> parameterTypes, int uniformArgumentCount) {
+        this(name, returnType, foreign, parameterTypes, uniformArgumentCount, null);
     }
 
     public KernelNode(String name, List<IrType> parameterTypes, int uniformArgumentCount) {

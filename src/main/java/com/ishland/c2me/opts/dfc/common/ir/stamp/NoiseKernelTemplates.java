@@ -33,7 +33,7 @@ public final class NoiseKernelTemplates {
     }
 
     public static ForeignKernelStamp bindShiftedNoise(RegistryEntry<FractalNoiseParameters> noise) {
-        return SHIFTED_NOISE.build("c2me_shifted_noise", List.of(noise));
+        return SHIFTED_NOISE.build("shifted_noise", List.of(noise));
     }
 
     public static ForeignKernelStamp bindBlendedComponent(
@@ -42,7 +42,7 @@ public final class NoiseKernelTemplates {
     }
 
     private static ForeignKernelStamp bindUnshiftedSource(Object source, double xzScale, double yScale) {
-        return UNSHIFTED_NOISE.build("c2me_unshifted_noise", List.of(source, xzScale, yScale));
+        return UNSHIFTED_NOISE.build("unshifted_noise", List.of(source, xzScale, yScale));
     }
 
     /// Selects one component from a shared BlendedNoise initialized from the terrain RNG.

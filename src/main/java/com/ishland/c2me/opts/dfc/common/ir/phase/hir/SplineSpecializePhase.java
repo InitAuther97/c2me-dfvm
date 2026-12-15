@@ -3,11 +3,11 @@ package com.ishland.c2me.opts.dfc.common.ir.phase.hir;
 import com.ishland.c2me.opts.dfc.common.ir.GraphContext;
 import com.ishland.c2me.opts.dfc.common.ir.graph.IrGraph;
 import com.ishland.c2me.opts.dfc.common.ir.graph.value.NodeState;
+import com.ishland.c2me.opts.dfc.common.ir.node.IrNode;
 import com.ishland.c2me.opts.dfc.common.ir.node.hir.spline.SplineEntry;
 import com.ishland.c2me.opts.dfc.common.ir.node.hir.spline.SplineNode;
 import com.ishland.c2me.opts.dfc.common.ir.node.mir.value.constant.FloatConstantNode;
 import com.ishland.c2me.opts.dfc.common.ir.phase.HighTierPhase;
-import com.ishland.flowsched.util.Assertions;
 
 /// This pass specializes splines into shape-verified node variants, strongest
 /// first:
@@ -48,21 +48,19 @@ public class SplineSpecializePhase implements HighTierPhase {
     /// Returns the strongest applicable specialization of the spline at the
     /// given id, or null if it is an unconstrained spline.
     private static SplineNode classify(IrGraph graph, int id) {
-        final var value = graph.getValue();
-        final var operands = value.getOperands(id);
-        final int count = operands.size() - 1;
+        final var entries = graph.getMemory().getOperands(id);
+        final int count = entries.size();
         if (count < 2) {
-            return null; // coordinate and at least two entries
+            return null;
         }
         final float[] locations = new float[count];
         boolean allDerivativesZero = true;
         for (int i = 0; i < count; i++) {
-            if (!(graph.getNode(operands.getInt(i + 1)) instanceof SplineEntry entry)) {
+            final int entryId = entries.getInt(i);
+            if (!(graph.getNode(entryId) instanceof SplineEntry entry)) {
                 return null;
             }
-            final var entryOperands = value.getOperands(operands.getInt(i + 1));
-            Assertions.assertTrue(entryOperands.size() == 1, "Spline entry must have exactly one value operand");
-            if (!(graph.getNode(entryOperands.getInt(0)) instanceof FloatConstantNode)) {
+            if (!(graph.getNode(IrNode.data(graph, entryId, 0)) instanceof FloatConstantNode)) {
                 return null; // not a constant table
             }
             allDerivativesZero &= entry.derivative() == 0.0f;

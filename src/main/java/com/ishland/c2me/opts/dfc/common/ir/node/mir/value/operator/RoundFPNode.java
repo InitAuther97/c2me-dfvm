@@ -16,12 +16,12 @@ public enum RoundFPNode implements ValueOpNode, FPUnaryOp {
     CEIL_F((byte) 1, true),
     NEAREST_F((byte) 2, true),
     TRUNCATE_F((byte) 3, true),
+    NEAREST_HALF_UP_F((byte) 4, true),
     FLOOR_D((byte) 0, false),
     CEIL_D((byte) 1, false),
     NEAREST_D((byte) 2, false),
     TRUNCATE_D((byte) 3, false),
-    ROUND_JAVA_F((byte) 4, true),
-    ROUND_JAVA_D((byte) 4, false);
+    NEAREST_HALF_UP_D((byte) 4, false);
 
     byte roundingMode;
     boolean isFloat;

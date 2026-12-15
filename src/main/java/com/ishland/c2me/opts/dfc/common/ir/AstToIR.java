@@ -3,6 +3,7 @@ package com.ishland.c2me.opts.dfc.common.ir;
 
 import com.ishland.c2me.opts.dfc.common.ir.graph.IrGraph;
 import com.ishland.c2me.opts.dfc.common.ir.node.IrNode;
+import com.ishland.c2me.opts.dfc.common.ir.node.hir.CacheNode;
 import com.ishland.c2me.opts.dfc.common.ir.node.hir.kernel.FindFirstNode;
 import com.ishland.c2me.opts.dfc.common.ir.node.hir.kernel.ISTable;
 import com.ishland.c2me.opts.dfc.common.ir.node.hir.kernel.IntervalSelectNode;
@@ -13,6 +14,8 @@ import com.ishland.c2me.opts.dfc.common.ir.node.hir.group.GroupNode;
 import com.ishland.c2me.opts.dfc.common.ir.node.hir.kernel.KernelInvokeNode;
 import com.ishland.c2me.opts.dfc.common.ir.node.hir.kernel.PackedVolumeNode;
 import com.ishland.c2me.opts.dfc.common.ir.node.hir.kernel.UnpackVolumeNode;
+import com.ishland.c2me.opts.dfc.common.ir.node.hir.spline.SplineEntry;
+import com.ishland.c2me.opts.dfc.common.ir.node.hir.spline.SplineNode;
 import com.ishland.c2me.opts.dfc.common.ir.node.hir.value.LerpNode;
 import com.ishland.c2me.opts.dfc.common.ir.node.hir.value.PowerFPNode;
 import com.ishland.c2me.opts.dfc.common.ir.node.hir.value.ScaleNegativeFPNode;
@@ -50,8 +53,10 @@ import com.ishland.c2me.opts.dfc.common.ir.type.IrType;
 import com.ishland.c2me.opts.dfc.common.ir.type.mir.FloatType;
 import com.ishland.c2me.opts.dfc.common.ir.type.mir.IntegerType;
 import it.unimi.dsi.fastutil.floats.FloatList;
+import net.minecraft.util.Identifier;
 import net.minecraft.util.math.Direction;
 import net.minecraft.util.math.DistanceMetric;
+import net.minecraft.util.math.Spline;
 import net.minecraft.util.math.noise.BlendedNoiseSampler;
 import net.minecraft.world.gen.densityfunction.BinaryOperationDensityFunction;
 import net.minecraft.world.gen.densityfunction.CacheDensityFunction;
@@ -71,14 +76,17 @@ import net.minecraft.world.gen.densityfunction.PowerDensityFunction;
 import net.minecraft.world.gen.densityfunction.RangeChoiceDensityFunction;
 import net.minecraft.world.gen.densityfunction.RoundingDensityFunction;
 import net.minecraft.world.gen.densityfunction.SliceDensityFunction;
+import net.minecraft.world.gen.densityfunction.SplineDensityFunction;
+import net.minecraft.world.gen.densityfunction.SplineDensityFunction.DensityFunctionWrapper;
 import net.minecraft.world.gen.densityfunction.UnaryOperationDensityFunction;
 import org.jetbrains.annotations.Nullable;
 
+import java.util.Collection;
 import java.util.IdentityHashMap;
 import java.util.List;
 import java.util.Map;
 
-/// Lowers a vanilla {@link DensityFunction} tree into our IR.
+/// Lowers vanilla {@link DensityFunction} trees into a shared HIR graph.
 ///
 /// Value types map to ordinary IR operations. A {@link KernelInvokeNode}
 /// samples the callee at an explicit work item supplied by the caller.
@@ -96,8 +104,8 @@ import java.util.Map;
 /// Standard body kernels take the packed launch volume followed by the
 /// work-item offset. The body unpacks the volume and computes the sample
 /// position as origin plus offset. Each kernel body is a pure value DAG attached to a
-/// KernelRootNode. The root kernel is the first root under START. Descriptors
-/// consume the group marker, and MIR lowering introduces executable control.
+/// KernelRootNode. Each group has its own lowering instance, so every generated
+/// descriptor, including foreign callees, consumes the group's marker.
 ///
 /// A {@link FindFirstNode} predicate receives the shared volume of search
 /// lines and the offsets of one probe. It returns whether the density at
@@ -129,25 +137,49 @@ public class AstToIR {
     private record Kernel(int descriptor, int root, int volume) {
     }
 
+    /// Lowers a single anonymous entry in its own group, first among the roots under START.
     public static GraphContext lower(DensityFunction function) {
-        final AstToIR lowering = new AstToIR();
+        final AstToIR lowering = new AstToIR(new GraphContext());
         lowering.buildKernel(function, null);
         return lowering.context;
     }
 
-    private final GraphContext context = new GraphContext();
-    private final IrGraph graph = context.getIrGraph();
-    private final int group = graph.addNode(GroupNode.TAG);
+    /// Each map defines a separate sharing scope. Its keys identify exported
+    /// kernels within that group, even when several keys refer to the same DF.
+    public static GraphContext lower(Collection<? extends Map<Identifier, ? extends DensityFunction>> groups) {
+        if (groups.stream().allMatch(Map::isEmpty)) {
+            throw new IllegalArgumentException("HIR requires at least one density function");
+        }
+        final GraphContext context = new GraphContext();
+        for (final var functions : groups) {
+            final AstToIR lowering = new AstToIR(context);
+            for (final var entry : functions.entrySet()) {
+                lowering.buildKernel(entry.getValue(), null, entry.getKey().toString());
+            }
+        }
+        return context;
+    }
+
+    private final GraphContext context;
+    private final IrGraph graph;
+    private final int group;
     private int nextKernelId;
 
-    private AstToIR() {
+    private AstToIR(GraphContext context) {
+        this.context = context;
+        this.graph = context.getIrGraph();
+        this.group = graph.addNode(GroupNode.TAG);
     }
 
     /// Builds a density kernel with the standard coordinate arguments and returns
     /// the callee's descriptor id.
     private int buildKernel(DensityFunction function, @Nullable Launch callLaunch) {
+        return buildKernel(function, callLaunch, null);
+    }
+
+    private int buildKernel(DensityFunction function, @Nullable Launch callLaunch, @Nullable String exportId) {
         final Kernel kernel = createKernel(new KernelNode("df/" + this.nextKernelId++ + ": " + function.getClass().getSimpleName(),
-                FloatType.TOP, null, BODY_PARAMETERS, 1));
+                FloatType.TOP, null, BODY_PARAMETERS, 1, exportId));
         final int value = mapFunction(function, new IdentityHashMap<>(), kernelCoordinates(kernel, callLaunch));
         finishKernel(kernel, value);
         return kernel.descriptor();
@@ -231,7 +263,9 @@ public class AstToIR {
             case RangeChoiceDensityFunction rangeChoice ->
                     mapRangeChoice(rangeChoice, mapped, coordinates);
             case CacheDensityFunction cache ->
-                    mapFunction(cache.input(), mapped, coordinates);
+                    addNode(CacheNode.INSTANCE, mapFunction(cache.input(), mapped, coordinates));
+            case SplineDensityFunction spline ->
+                    mapSpline(spline.spline(), mapped, coordinates, new IdentityHashMap<>());
             case LerpDensityFunction lerp ->
                     mapLerp(lerp, mapped, coordinates);
             case InterpolatedDensityFunction interpolated ->
@@ -244,6 +278,30 @@ public class AstToIR {
                     "Unsupported density function type: " + function.getClass().getName());
         };
         mapped.put(function, id);
+        return id;
+    }
+
+    /// Share repeated sub-splines within this expansion, keeping a separate
+    /// entry for each knot. Coordinates use the enclosing kernel's DF mapping.
+    private int mapSpline(Spline<DensityFunctionWrapper> spline, Map<DensityFunction, Integer> mapped,
+                          Coordinates coordinates, Map<Spline<DensityFunctionWrapper>, Integer> splines) {
+        final Integer existing = splines.get(spline);
+        if (existing != null) return existing;
+        final int id = switch (spline) {
+            case Spline.FixedFloatFunction<DensityFunctionWrapper> fixed ->
+                    addNode(new FloatConstantNode(fixed.value()));
+            case Spline.Implementation<DensityFunctionWrapper>(var coordinate, var locations, var values, var derivatives) -> {
+                final int input = mapFunction(coordinate.function(), mapped, coordinates);
+                final int parent = addNode(SplineNode.SPLINE, input);
+                for (int i = 0; i < values.size(); i++) {
+                    final int child = mapSpline(values.get(i), mapped, coordinates, splines);
+                    final int entry = addNode(new SplineEntry(derivatives[i], locations[i]), child);
+                    graph.getMemory().appendEdge(entry, parent);
+                }
+                yield parent;
+            }
+        };
+        splines.put(spline, id);
         return id;
     }
 
@@ -437,7 +495,7 @@ public class AstToIR {
     private int mapRounding(RoundingDensityFunction function, Map<DensityFunction, Integer> mapped, Coordinates coordinates) {
         final RoundFPNode operation = switch (function.type()) {
             case FLOOR -> RoundFPNode.FLOOR_F;
-            case ROUND -> RoundFPNode.ROUND_JAVA_F;
+            case ROUND -> RoundFPNode.NEAREST_HALF_UP_F;
             case CEIL -> RoundFPNode.CEIL_F;
             case TRUNCATE -> RoundFPNode.TRUNCATE_F;
         };

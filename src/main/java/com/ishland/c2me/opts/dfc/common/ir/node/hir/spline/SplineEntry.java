@@ -8,8 +8,8 @@ import com.ishland.c2me.opts.dfc.common.ir.phase.scalar.Canonicalizer;
 import com.ishland.c2me.opts.dfc.common.ir.type.IrType;
 import com.ishland.c2me.opts.dfc.common.ir.type.mir.FloatType;
 
-/// A single spline point. Its single value operand computes the point's
-/// y-value at the sample context.
+/// A knot consumed by its parent {@link SplineNode} through a memory edge.
+/// Value operand 0 supplies the knot's f32 value at the sample context.
 public record SplineEntry(
         float derivative,
         float location

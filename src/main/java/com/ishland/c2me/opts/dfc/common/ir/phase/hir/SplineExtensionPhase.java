@@ -2,13 +2,13 @@ package com.ishland.c2me.opts.dfc.common.ir.phase.hir;
 
 import com.ishland.c2me.opts.dfc.common.ir.GraphContext;
 import com.ishland.c2me.opts.dfc.common.ir.graph.IrGraph;
+import com.ishland.c2me.opts.dfc.common.ir.node.IrNode;
 import com.ishland.c2me.opts.dfc.common.ir.node.hir.spline.SplineEntry;
 import com.ishland.c2me.opts.dfc.common.ir.node.hir.spline.SplineNode;
 import com.ishland.c2me.opts.dfc.common.ir.phase.HighTierPhase;
 import com.ishland.c2me.opts.dfc.common.ir.type.IrType;
 import com.ishland.c2me.opts.dfc.common.ir.type.mir.FloatType;
 import com.ishland.c2me.opts.dfc.common.ir.type.util.TypeUtil;
-import com.ishland.flowsched.util.Assertions;
 
 /// This pass analyzes spline nodes and does proper extending or merging
 /// to spline's sample points, so all inputs fall into the definition range.
@@ -33,7 +33,7 @@ public class SplineExtensionPhase implements HighTierPhase {
     @Override
     public void run() {
         final IrGraph graph = ctx.getIrGraph();
-        final var value = graph.getValue();
+        final var memory = graph.getMemory();
         final int size = graph.nodes().size();
         for (int id = 0; id < size; id++) {
             if (graph.get(id) == null || !(graph.getNode(id) instanceof SplineNode spline)) {
@@ -42,13 +42,13 @@ public class SplineExtensionPhase implements HighTierPhase {
             if (spline == SplineNode.UNIFORM_TABLE) {
                 continue; // uniform tables keep their stride contract: out-of-range inputs already take the endpoint value
             }
-            final var operands = value.getOperands(id);
-            if (operands.size() < 3) {
-                continue; // coordinate and at least two entries; single-point splines belong to SplineSimplifyPhase
+            final var entries = memory.getOperands(id);
+            if (entries.size() < 2) {
+                continue; // single-point splines belong to SplineSimplifyPhase
             }
-            final int coordinate = operands.getInt(0);
-            final int firstId = operands.getInt(1);
-            final int lastId = operands.getInt(operands.size() - 1);
+            final int coordinate = IrNode.data(graph, id, 0);
+            final int firstId = entries.getInt(0);
+            final int lastId = entries.getInt(entries.size() - 1);
             if (!(graph.getNode(firstId) instanceof SplineEntry(float derivative, float location))) {
                 continue;
             }
@@ -66,20 +66,14 @@ public class SplineExtensionPhase implements HighTierPhase {
 
             if (derivative == 0.0f && min < location) {
                 final int phantom = graph.addNode(new SplineEntry(0.0f, min));
-                value.appendEdge(singleValueOperand(graph, firstId), phantom);
-                value.insertEdge(id, 1, phantom);
+                graph.getValue().appendEdge(IrNode.data(graph, firstId, 0), phantom);
+                memory.insertEdge(id, 0, phantom);
             }
             if (derivative1 == 0.0f && max > location1) {
                 final int phantom = graph.addNode(new SplineEntry(0.0f, max));
-                value.appendEdge(singleValueOperand(graph, lastId), phantom);
-                value.appendEdge(phantom, id);
+                graph.getValue().appendEdge(IrNode.data(graph, lastId, 0), phantom);
+                memory.appendEdge(phantom, id);
             }
         }
-    }
-
-    private static int singleValueOperand(IrGraph graph, int entry) {
-        final var operands = graph.getValue().getOperands(entry);
-        Assertions.assertTrue(operands.size() == 1, "Spline entry must have exactly one value operand");
-        return operands.getInt(0);
     }
 }

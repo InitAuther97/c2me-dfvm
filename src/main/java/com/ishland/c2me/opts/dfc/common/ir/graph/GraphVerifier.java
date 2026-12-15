@@ -17,6 +17,8 @@ import com.ishland.c2me.opts.dfc.common.ir.node.hir.kernel.KernelRootNode;
 import com.ishland.c2me.opts.dfc.common.ir.node.hir.kernel.KernelNode;
 import com.ishland.c2me.opts.dfc.common.ir.node.hir.kernel.PackedVolumeNode;
 import com.ishland.c2me.opts.dfc.common.ir.node.hir.kernel.UnpackVolumeNode;
+import com.ishland.c2me.opts.dfc.common.ir.node.hir.spline.SplineEntry;
+import com.ishland.c2me.opts.dfc.common.ir.node.hir.spline.SplineNode;
 import com.ishland.c2me.opts.dfc.common.ir.node.mir.PathSelectionNode;
 import com.ishland.c2me.opts.dfc.common.ir.node.mir.ProxyNode;
 import com.ishland.c2me.opts.dfc.common.ir.node.mir.memory.MemOpNode;
@@ -38,12 +40,14 @@ import com.ishland.c2me.opts.dfc.common.ir.phase.PhaseStage;
 import com.ishland.c2me.opts.dfc.common.ir.type.mir.BooleanType;
 import com.ishland.c2me.opts.dfc.common.ir.type.FormalType;
 import com.ishland.c2me.opts.dfc.common.ir.type.hir.VolumeType;
+import com.ishland.c2me.opts.dfc.common.ir.type.mir.FloatType;
 import com.ishland.c2me.opts.dfc.common.ir.type.mir.IntegerType;
 import com.ishland.c2me.opts.dfc.common.ir.type.util.TypeUtil;
 import it.unimi.dsi.fastutil.ints.IntArrayList;
 import it.unimi.dsi.fastutil.ints.IntList;
 
 import java.util.BitSet;
+import java.util.HashSet;
 
 /// Verifies the structural invariants of the graph for a given
 /// {@link PhaseStage}.
@@ -277,8 +281,7 @@ public final class GraphVerifier {
                         "HIR body node %d (%s) must not have control edges", id, name(graph, id));
             }
             if (node instanceof GroupNode) {
-                check(graph.getValue().getOperands(id).isEmpty() && graph.getMemory().getOperands(id).isEmpty(),
-                        "GroupNode %d must not consume values or memory operands", id);
+                verifyGroup(graph, id);
             } else if (node instanceof CacheNode) {
                 check(graph.getValue().getOperands(id).size() == 1,
                         "CacheNode %d must consume exactly one input value", id);
@@ -286,6 +289,8 @@ public final class GraphVerifier {
                         "CacheNode %d is a value passthrough and must not have memory edges", id);
             } else if (node instanceof ISTable table) {
                 verifyIntervalTable(graph, id, table);
+            } else if (node instanceof SplineNode || node instanceof SplineEntry) {
+                verifySplineComponent(graph, id, node);
             } else if (node instanceof PackedVolumeNode || node instanceof UnpackVolumeNode) {
                 verifyVolumeOperation(graph, id, node);
             }
@@ -311,6 +316,19 @@ public final class GraphVerifier {
             } else if (node == PackedVolumeNode.PACK) {
                 check(uniformity.isUniform(id), "PackedVolumeNode %d must consume only uniform values", id);
             }
+        }
+    }
+
+    private static void verifyGroup(IrGraph graph, int id) {
+        check(graph.getValue().getOperands(id).isEmpty() && graph.getMemory().getOperands(id).isEmpty(),
+                "GroupNode %d must not consume values or memory operands", id);
+        final var exports = new HashSet<String>();
+        for (int usage : graph.getMemory().getUsages(id)) {
+            check(graph.getNode(usage) instanceof KernelNode,
+                    "GroupNode %d may only be consumed by kernel descriptors, got %d", id, usage);
+            final String exportId = ((KernelNode) graph.getNode(usage)).exportId();
+            check(exportId == null || exports.add(exportId),
+                    "GroupNode %d has duplicate kernel export %s", id, exportId);
         }
     }
 
@@ -468,6 +486,31 @@ public final class GraphVerifier {
         if (selection == IntervalSelectNode.RANGE_CHOICE) {
             check(branches.size() == 3 && branches.getInt(0) == branches.getInt(2),
                     "Range choice %d must have three branch slots with the same kernel at both ends", id);
+        }
+    }
+
+    private static void verifySplineComponent(IrGraph graph, int id, IrNode node) {
+        final IntList values = graph.getValue().getOperands(id);
+        check(values.size() == 1, "%s at %d must consume exactly one value", node, id);
+        final var type = TypeUtil.getValueType(graph, values.getInt(0));
+        check(type == FormalType.TOP || type instanceof FloatType,
+                "%s at %d requires an f32 input, got %s", node, id, type);
+
+        final IntList memory = graph.getMemory().getOperands(id);
+        if (node instanceof SplineNode) {
+            check(!memory.isEmpty(), "SplineNode %d must have at least one entry", id);
+            for (int entry : memory) {
+                check(graph.getNode(entry) instanceof SplineEntry,
+                        "SplineNode %d expects a SplineEntry, got memory operand %d", id, entry);
+            }
+            check(graph.getMemory().getUsages(id).isEmpty(), "SplineNode %d must produce only a value", id);
+        } else {
+            check(memory.isEmpty() && graph.getValue().getUsages(id).isEmpty(),
+                    "SplineEntry %d must have no memory operands or value usages", id);
+            for (int parent : graph.getMemory().getUsages(id)) {
+                check(graph.getNode(parent) instanceof SplineNode,
+                        "SplineEntry %d may only feed a SplineNode, got %d", id, parent);
+            }
         }
     }
 

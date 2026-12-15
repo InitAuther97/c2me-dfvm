@@ -10,7 +10,6 @@ import com.ishland.c2me.opts.dfc.common.ir.node.mir.value.constant.FloatConstant
 import com.ishland.c2me.opts.dfc.common.ir.node.mir.value.operator.AddFPNode;
 import com.ishland.c2me.opts.dfc.common.ir.node.mir.value.operator.MulFPNode;
 import com.ishland.c2me.opts.dfc.common.ir.node.mir.value.operator.SubFPNode;
-import com.ishland.flowsched.util.Assertions;
 import it.unimi.dsi.fastutil.ints.IntList;
 
 /// This pass recognizes Splines with only one defined point
@@ -35,31 +34,29 @@ public class SplineSimplifyPhase extends HIRCanonicalizationPhase {
     @Override
     public void run() {
         final IrGraph graph = ctx.getIrGraph();
-        final var value = graph.getValue();
         final int size = graph.nodes().size();
         for (int id = 0; id < size; id++) {
             if (graph.get(id) == null || !(graph.getNode(id) instanceof SplineNode)) {
                 continue;
             }
-            final var operands = value.getOperands(id);
-            if (operands.size() == 2) {
-                rewriteSinglePoint(graph, id, operands);
-            } else if (operands.size() == 3) {
-                rewriteSameValuePair(graph, id, operands);
+            final var entries = graph.getMemory().getOperands(id);
+            if (entries.size() == 1) {
+                rewriteSinglePoint(graph, id, entries.getInt(0));
+            } else if (entries.size() == 2) {
+                rewriteSameValuePair(graph, id, entries);
             }
         }
         canonicalize();
     }
 
-    /// Coordinate followed by a single entry: the spline is the linear
-    /// extension `value + derivative * (x - location)`.
-    private void rewriteSinglePoint(IrGraph graph, int id, IntList operands) {
+    /// A single knot gives the linear extension `value + derivative * (x - location)`.
+    private void rewriteSinglePoint(IrGraph graph, int id, int entryId) {
         final var value = graph.getValue();
-        if (!(graph.getNode(operands.getInt(1)) instanceof SplineEntry entry)) {
+        if (!(graph.getNode(entryId) instanceof SplineEntry entry)) {
             return;
         }
-        final int coordinate = operands.getInt(0);
-        final int yValue = singleValueOperand(graph, operands.getInt(1));
+        final int coordinate = IrNode.data(graph, id, 0);
+        final int yValue = IrNode.data(graph, entryId, 0);
 
         final int location = graph.addNode(new FloatConstantNode(entry.location()));
         final int sub = graph.addNode(SubFPNode.SUB_F);
@@ -84,20 +81,19 @@ public class SplineSimplifyPhase extends HIRCanonicalizationPhase {
         transfer(graph, id, add);
     }
 
-    /// Coordinate followed by two entries sharing one y-value with zero
-    /// derivatives: the spline evaluates to that value for every input.
-    private void rewriteSameValuePair(IrGraph graph, int id, IntList operands) {
-        if (!(graph.getNode(operands.getInt(1)) instanceof SplineEntry first)) {
+    /// Two zero-derivative knots with the same endpoint expression reduce to that expression.
+    private void rewriteSameValuePair(IrGraph graph, int id, IntList entries) {
+        if (!(graph.getNode(entries.getInt(0)) instanceof SplineEntry first)) {
             return;
         }
-        if (!(graph.getNode(operands.getInt(2)) instanceof SplineEntry second)) {
+        if (!(graph.getNode(entries.getInt(1)) instanceof SplineEntry second)) {
             return;
         }
         if (first.derivative() != 0.0f || second.derivative() != 0.0f) {
             return;
         }
-        final int yValue = singleValueOperand(graph, operands.getInt(1));
-        if (!sameValue(graph, yValue, singleValueOperand(graph, operands.getInt(2)))) {
+        final int yValue = IrNode.data(graph, entries.getInt(0), 0);
+        if (!sameValue(graph, yValue, IrNode.data(graph, entries.getInt(1), 0))) {
             return;
         }
         transfer(graph, id, yValue);
@@ -121,11 +117,5 @@ public class SplineSimplifyPhase extends HIRCanonicalizationPhase {
         return graph.getNode(a) instanceof FloatConstantNode first
                 && graph.getNode(b) instanceof FloatConstantNode second
                 && Float.floatToIntBits(first.constant()) == Float.floatToIntBits(second.constant());
-    }
-
-    private static int singleValueOperand(IrGraph graph, int entry) {
-        final var operands = graph.getValue().getOperands(entry);
-        Assertions.assertTrue(operands.size() == 1, "Spline entry must have exactly one value operand");
-        return operands.getInt(0);
     }
 }
