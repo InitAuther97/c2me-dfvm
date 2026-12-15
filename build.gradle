@@ -53,6 +53,7 @@ def compileNative = tasks.register('compileNative', Exec) {
 }
 
 loom {
+    accessWidenerPath = file('src/main/resources/c2me-dfvm.accesswidener')
     useIntermediateMappings = true
     intermediaryUrl = 'https://repo.codemc.io/repository/relativitymc/org/relativitymc/intermediary/%1$s/intermediary-%1$s-v2.jar'
 

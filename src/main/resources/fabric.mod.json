@@ -1,0 +1,21 @@
+{
+  "schemaVersion": 1,
+  "id": "c2me-dfvm",
+  "version": "${version}",
+  "name": "C2ME DFVM",
+  "environment": "*",
+  "accessWidener": "c2me-dfvm.accesswidener",
+  "entrypoints": {
+    "main": [
+      "com.ishland.c2me.opts.dfc.common.poc.benchmark.SplineBenchmarkEntrypoint"
+    ]
+  },
+  "mixins": [
+    "c2me-dfvm.mixins.json"
+  ],
+  "depends": {
+    "fabricloader": ">=${loader_version}",
+    "minecraft": "${minecraft_version}",
+    "java": ">=25"
+  }
+}

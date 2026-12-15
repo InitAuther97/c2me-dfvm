@@ -1,0 +1,14 @@
+accessWidener v2 named
+
+# Read the seeded noise layers in Vanilla's accumulation order.
+accessible class net/minecraft/util/math/noise/CompositeNoiseSampler$Component
+accessible field net/minecraft/util/math/noise/CompositeNoiseSampler components [Lnet/minecraft/util/math/noise/CompositeNoiseSampler$Component;
+accessible field net/minecraft/util/math/noise/LatticedNoiseSampler originX D
+accessible field net/minecraft/util/math/noise/LatticedNoiseSampler originY D
+accessible field net/minecraft/util/math/noise/LatticedNoiseSampler originZ D
+accessible field net/minecraft/util/math/noise/LatticedNoiseSampler permutation [B
+accessible field net/minecraft/util/math/noise/LegacyPerlinNoiseSampler offsetScale D
+
+# Use the loaded world's compile context for density-function range reports.
+accessible field net/minecraft/world/gen/noise/NoiseConfig cache Lnet/minecraft/world/gen/sampler/SamplerCache;
+accessible field net/minecraft/world/gen/sampler/SamplerCache context Lnet/minecraft/world/gen/densityfunction/DensityFunction$CompileContext;
