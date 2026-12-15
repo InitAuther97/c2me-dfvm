@@ -14,7 +14,6 @@ import com.ishland.c2me.opts.dfc.common.ir.node.hir.group.GroupNode;
 import com.ishland.c2me.opts.dfc.common.ir.node.hir.kernel.KernelInvokeNode;
 import com.ishland.c2me.opts.dfc.common.ir.node.hir.kernel.PackedVolumeNode;
 import com.ishland.c2me.opts.dfc.common.ir.node.hir.kernel.UnpackVolumeNode;
-import com.ishland.c2me.opts.dfc.common.ir.node.hir.spline.SplineEntry;
 import com.ishland.c2me.opts.dfc.common.ir.node.hir.spline.SplineNode;
 import com.ishland.c2me.opts.dfc.common.ir.node.hir.value.BeardifierNode;
 import com.ishland.c2me.opts.dfc.common.ir.node.hir.value.LerpNode;
@@ -53,6 +52,7 @@ import com.ishland.c2me.opts.dfc.common.ir.type.IrType;
 import com.ishland.c2me.opts.dfc.common.ir.type.mir.FloatType;
 import com.ishland.c2me.opts.dfc.common.ir.type.mir.IntegerType;
 import it.unimi.dsi.fastutil.floats.FloatList;
+import it.unimi.dsi.fastutil.ints.IntArrayList;
 import net.minecraft.util.Identifier;
 import net.minecraft.util.math.Direction;
 import net.minecraft.util.math.DistanceMetric;
@@ -302,8 +302,8 @@ public class AstToIR {
         return id;
     }
 
-    /// Share repeated sub-splines within this expansion, keeping a separate
-    /// entry for each knot. Coordinates use the enclosing kernel's DF mapping.
+    /// Keep fixed endpoints in the knot table. Each dynamic knot has its own
+    /// operand slot, but repeated references share the same child computation.
     private int mapSpline(Spline<DensityFunctionWrapper> spline, Map<DensityFunction, Integer> mapped,
                           Coordinates coordinates, Map<Spline<DensityFunctionWrapper>, Integer> splines) {
         final Integer existing = splines.get(spline);
@@ -312,14 +312,21 @@ public class AstToIR {
             case Spline.FixedFloatFunction<DensityFunctionWrapper> fixed ->
                     addNode(new FloatConstantNode(fixed.value()));
             case Spline.Implementation<DensityFunctionWrapper>(var coordinate, var locations, var values, var derivatives) -> {
-                final int input = mapFunction(coordinate.function(), mapped, coordinates);
-                final int parent = addNode(SplineNode.SPLINE, input);
+                final IntArrayList operands = new IntArrayList();
+                operands.add(mapFunction(coordinate.function(), mapped, coordinates));
+                final float[] endpoints = new float[values.size()];
                 for (int i = 0; i < values.size(); i++) {
-                    final int child = mapSpline(values.get(i), mapped, coordinates, splines);
-                    final int entry = addNode(new SplineEntry(derivatives[i], locations[i]), child);
-                    graph.getMemory().appendEdge(entry, parent);
+                    final var endpoint = values.get(i);
+                    if (endpoint instanceof Spline.FixedFloatFunction<DensityFunctionWrapper> fixed) {
+                        if (Float.isNaN(fixed.value())) throw new IllegalArgumentException("NaN spline constant");
+                        endpoints[i] = fixed.value();
+                    } else {
+                        endpoints[i] = Float.NaN;
+                        operands.add(mapSpline(endpoint, mapped, coordinates, splines));
+                    }
                 }
-                yield parent;
+                // Snapshot the two arrays owned by Minecraft. The IR can share them from here on.
+                yield addNode(new SplineNode(derivatives.clone(), locations.clone(), endpoints), operands.toIntArray());
             }
         };
         splines.put(spline, id);

@@ -17,7 +17,6 @@ import com.ishland.c2me.opts.dfc.common.ir.node.hir.kernel.KernelRootNode;
 import com.ishland.c2me.opts.dfc.common.ir.node.hir.kernel.KernelNode;
 import com.ishland.c2me.opts.dfc.common.ir.node.hir.kernel.PackedVolumeNode;
 import com.ishland.c2me.opts.dfc.common.ir.node.hir.kernel.UnpackVolumeNode;
-import com.ishland.c2me.opts.dfc.common.ir.node.hir.spline.SplineEntry;
 import com.ishland.c2me.opts.dfc.common.ir.node.hir.spline.SplineNode;
 import com.ishland.c2me.opts.dfc.common.ir.node.hir.value.BeardifierNode;
 import com.ishland.c2me.opts.dfc.common.ir.node.mir.PathSelectionNode;
@@ -223,8 +222,8 @@ public final class GraphVerifier {
                 verifyBeardifier(graph, id);
             } else if (node instanceof ISTable table) {
                 verifyIntervalTable(graph, id, table);
-            } else if (node instanceof SplineNode || node instanceof SplineEntry) {
-                verifySplineComponent(graph, id, node);
+            } else if (node instanceof SplineNode spline) {
+                verifySpline(graph, id, spline);
             } else if (node instanceof PackedVolumeNode || node instanceof UnpackVolumeNode) {
                 verifyVolumeOperation(graph, id, node);
             }
@@ -435,29 +434,21 @@ public final class GraphVerifier {
         }
     }
 
-    private static void verifySplineComponent(IrGraph graph, int id, IrNode node) {
-        final IntList values = graph.getValue().getOperands(id);
-        check(values.size() == 1, "%s at %d must consume exactly one value", node, id);
-        final var type = TypeUtil.getValueType(graph, values.getInt(0));
-        check(type == FormalType.TOP || type instanceof FloatType,
-                "%s at %d requires an f32 input, got %s", node, id, type);
-
-        final IntList memory = graph.getMemory().getOperands(id);
-        if (node instanceof SplineNode) {
-            check(!memory.isEmpty(), "SplineNode %d must have at least one entry", id);
-            for (int entry : memory) {
-                check(graph.getNode(entry) instanceof SplineEntry,
-                        "SplineNode %d expects a SplineEntry, got memory operand %d", id, entry);
-            }
-            check(graph.getMemory().getUsages(id).isEmpty(), "SplineNode %d must produce only a value", id);
-        } else {
-            check(memory.isEmpty() && graph.getValue().getUsages(id).isEmpty(),
-                    "SplineEntry %d must have no memory operands or value usages", id);
-            for (int parent : graph.getMemory().getUsages(id)) {
-                check(graph.getNode(parent) instanceof SplineNode,
-                        "SplineEntry %d may only feed a SplineNode, got %d", id, parent);
-            }
+    private static void verifySpline(IrGraph graph, int id, SplineNode spline) {
+        final IntList operands = graph.getValue().getOperands(id);
+        int children = 0;
+        for (int i = 0; i < spline.size(); i++) {
+            if (spline.hasChild(i)) children++;
         }
+        check(operands.size() == 1 + children,
+                "SplineNode %d requires a coordinate and %d child values, got %d operands", id, children, operands.size());
+        for (int slot = 0; slot < operands.size(); slot++) {
+            final var type = TypeUtil.getValueType(graph, operands.getInt(slot));
+            check(type == FormalType.TOP || type instanceof FloatType,
+                    "SplineNode %d operand %d must be f32, got %s", id, slot, type);
+        }
+        check(graph.getMemory().getOperands(id).isEmpty() && graph.getMemory().getUsages(id).isEmpty(),
+                "SplineNode %d must have only value edges", id);
     }
 
     private static void verifyIntervalTable(IrGraph graph, int id, ISTable table) {
