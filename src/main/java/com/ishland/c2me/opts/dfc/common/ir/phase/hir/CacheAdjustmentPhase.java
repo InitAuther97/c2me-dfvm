@@ -18,8 +18,8 @@ import java.util.BitSet;
 /// Removes CacheNodes whose saved computation costs at most a MIR load.
 /// Each value or caller-side metadata expression is counted once. Nested caches
 /// are existing load boundaries and contribute no saved work. Kernel invocations
-/// are charged as loads from materialized fills, without entering callee bodies;
-/// predicate scans retain the coarse search cost used by the tree cost model.
+/// are charged as loads from materialized fills, without entering callee bodies.
+/// Predicate scans use a fixed search cost.
 public class CacheAdjustmentPhase implements HighTierPhase {
 
     private static final int LOAD_COST = LoadNode.LOAD.getCost();

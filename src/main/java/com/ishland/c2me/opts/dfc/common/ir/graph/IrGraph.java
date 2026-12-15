@@ -9,7 +9,6 @@ import com.ishland.c2me.opts.dfc.common.ir.node.mir.cfg.FunctionBeginNode;
 import com.ishland.c2me.opts.dfc.common.ir.node.mir.cfg.ReturnNode;
 import com.ishland.c2me.opts.dfc.common.ir.node.mir.value.constant.ConstantNode;
 import com.ishland.c2me.opts.dfc.common.ir.node.mir.value.function.FunctionNode;
-import com.ishland.c2me.opts.dfc.common.ir.node.tree.mirror.ConstantTree;
 import com.ishland.c2me.opts.dfc.common.ir.type.IrType;
 import com.ishland.flowsched.util.Assertions;
 import it.unimi.dsi.fastutil.ints.*;
@@ -143,8 +142,7 @@ public class IrGraph {
     static boolean isPooledConstant(IrNode node) {
         return node instanceof ConstantNode
                 || node instanceof KernelNode
-                || node instanceof FunctionNode
-                || node instanceof ConstantTree;
+                || node instanceof FunctionNode;
     }
 
     protected int allocate(NodeState item) {

@@ -34,8 +34,6 @@ import com.ishland.c2me.opts.dfc.common.ir.node.mir.cfg.IfBranchNode;
 import com.ishland.c2me.opts.dfc.common.ir.node.mir.cfg.MergeNode;
 import com.ishland.c2me.opts.dfc.common.ir.node.mir.cfg.ProgramNode;
 import com.ishland.c2me.opts.dfc.common.ir.node.mir.cfg.ReturnNode;
-import com.ishland.c2me.opts.dfc.common.ir.node.tree.RootNode;
-import com.ishland.c2me.opts.dfc.common.ir.node.tree.TreeIRNode;
 import com.ishland.c2me.opts.dfc.common.ir.phase.PhaseStage;
 import com.ishland.c2me.opts.dfc.common.ir.type.mir.BooleanType;
 import com.ishland.c2me.opts.dfc.common.ir.type.FormalType;
@@ -57,13 +55,9 @@ import java.util.HashSet;
 /// control inputs and END has no control outputs. Every pooled constant takes
 /// memory operand 0 from the graph's constant pool, exactly once.
 ///
-/// - {@link PhaseStage#TREE}: START points to one or more {@link RootNode}s;
-///   every RootNode takes its only control edge from START and is consumed
-///   by END. No programs are defined and no other control nodes exist.
 /// - {@link PhaseStage#HIR}: START points to body roots, each consuming its
-///   kernel descriptor and one result value. Bodies are pure value DAGs;
-///   argument memory operands mark ownership. No MIR programs are defined,
-///   and no {@link TreeIRNode}s may remain.
+///   kernel descriptor and one result value. Bodies are pure value DAGs.
+///   Argument memory operands mark ownership. No MIR programs are defined.
 /// - {@link PhaseStage#MIR}: executable programs with
 ///   {@link FunctionBeginNode} entries and explicit block
 ///   structure ({@link IfBranchNode}, {@link BranchBeginNode},
@@ -87,7 +81,6 @@ public final class GraphVerifier {
         verifyConstantPool(graph, start, end, ctx.getConstantPool());
         verifyControlOrdering(graph);
         switch (stage) {
-            case TREE -> verifyTree(graph, start, end);
             case HIR -> verifyHir(graph, start, end);
             case MIR -> verifyPrograms(graph, start, end);
         }
@@ -171,66 +164,6 @@ public final class GraphVerifier {
         check(pools == 1, "Graph must contain exactly one ConstantPoolNode, got %d", pools);
     }
 
-    /// Tree stage: every RootNode consumes START and is consumed by END; no
-    /// other control-spine nodes and no defined programs.
-    private static void verifyTree(IrGraph graph, int start, int end) {
-        final EdgeAccessor control = graph.getControl();
-        final IntList entries = control.getUsages(start);
-        int rootCount = 0;
-        for (int i = 0; i < entries.size(); i++) {
-            final int root = entries.getInt(i);
-            final IrNode node = graph.getNode(root);
-            check(node instanceof RootNode || node instanceof ConstantPoolNode,
-                    "Tree stage program start %d may only point to RootNodes and the constant pool, got %s at %d",
-                    start, name(graph, root), root);
-            if (node instanceof RootNode) rootCount++;
-        }
-        check(rootCount > 0,
-                "Tree stage program start %d must point to at least one RootNode", start);
-        final IntList endOperands = control.getOperands(end);
-        for (int i = 0; i < endOperands.size(); i++) {
-            final int operand = endOperands.getInt(i);
-            final IrNode node = graph.getNode(operand);
-            check(node instanceof RootNode || node instanceof ConstantPoolNode,
-                    "Program end %d may only be pointed to by RootNodes and the constant pool in the tree stage, got %s at %d",
-                    end, name(graph, operand), operand);
-        }
-        check(graph.countPrograms() == 0,
-                "Tree stage must not define programs, got %d", graph.countPrograms());
-        for (int id = 0; id < graph.nodes().size(); id++) {
-            if (graph.get(id) == null) continue;
-            final IrNode node = graph.getNode(id);
-            if (node instanceof ProgramNode boundary) {
-                check((id == start) == (boundary == ProgramNode.START),
-                        "Duplicate program boundary node at %d", id);
-            } else if (node instanceof RootNode) {
-                final IntList operands = control.getOperands(id);
-                check(operands.size() == 1 && operands.getInt(0) == start,
-                        "RootNode %d must have START %d as its only control operand, got %s",
-                        id, start, operands);
-                int spineSuccessors = 0;
-                final IntList usages = control.getUsages(id);
-                for (int i = 0; i < usages.size(); i++) {
-                    final int usage = usages.getInt(i);
-                    final IrNode usageNode = graph.getNode(usage);
-                    if (usageNode instanceof ControlNode || usageNode instanceof RootNode) {
-                        check(usage == end,
-                                "RootNode %d may only point to END %d on the control spine, got %s at %d",
-                                id, end, name(graph, usage), usage);
-                        spineSuccessors++;
-                    }
-                }
-                check(spineSuccessors == 1,
-                        "RootNode %d must flow into END %d, got %s", id, end, usages);
-            } else if (node instanceof ConstantPoolNode) {
-                // verified by verifyConstantPool
-            } else {
-                check(!(node instanceof ControlNode),
-                        "Tree stage may not contain control node %s at %d", name(graph, id), id);
-            }
-        }
-    }
-
     private static void verifyHir(IrGraph graph, int start, int end) {
         final EdgeAccessor control = graph.getControl();
         check(graph.countPrograms() == 0,
@@ -250,8 +183,6 @@ public final class GraphVerifier {
         for (int id = 0; id < graph.nodes().size(); id++) {
             if (graph.get(id) == null) continue;
             final IrNode node = graph.getNode(id);
-            check(!(node instanceof TreeIRNode),
-                    "HIR graph must not contain tree node %s at %d", name(graph, id), id);
             if (node instanceof ProgramNode || node instanceof ConstantPoolNode || node instanceof KernelNode
                     || node instanceof GroupNode) {
                 check(graph.getValue().getUsages(id).isEmpty(),

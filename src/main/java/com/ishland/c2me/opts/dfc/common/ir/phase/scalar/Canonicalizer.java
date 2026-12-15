@@ -12,7 +12,6 @@ import com.ishland.c2me.opts.dfc.common.ir.node.mir.cfg.ConstantPoolNode;
 import com.ishland.c2me.opts.dfc.common.ir.node.mir.cfg.FunctionBeginNode;
 import com.ishland.c2me.opts.dfc.common.ir.node.mir.cfg.ProgramNode;
 import com.ishland.c2me.opts.dfc.common.ir.node.mir.cfg.ReturnNode;
-import com.ishland.c2me.opts.dfc.common.ir.node.tree.RootNode;
 import com.ishland.c2me.opts.dfc.common.ir.type.hir.VolumeType;
 import it.unimi.dsi.fastutil.ints.IntArrayList;
 import it.unimi.dsi.fastutil.ints.IntArrays;
@@ -91,7 +90,7 @@ public class Canonicalizer implements Runnable {
         return node instanceof ProgramNode || node instanceof FunctionBeginNode
                 || node instanceof KernelRootNode || node instanceof ReturnNode
                 || (node instanceof KernelArgumentNode argument && argument.type() == VolumeType.INSTANCE)
-                || node instanceof RootNode || node instanceof ConstantPoolNode;
+                || node instanceof ConstantPoolNode;
     }
 
 
