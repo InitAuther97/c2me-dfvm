@@ -16,10 +16,10 @@ public class FloatUtil {
 
     public static FloatType mul(FloatType first, FloatType second) {
         if (!first.isDetermined() || !second.isDetermined()) return FloatType.TOP;
-        float p1 = first.min() * second.min();
-        float p2 = first.min() * second.max();
-        float p3 = first.max() * second.min();
-        float p4 = first.max() * second.max();
+        final float p1 = intervalProduct(first.min(), second.min());
+        final float p2 = intervalProduct(first.min(), second.max());
+        final float p3 = intervalProduct(first.max(), second.min());
+        final float p4 = intervalProduct(first.max(), second.max());
         return of(min4(p1, p2, p3, p4), max4(p1, p2, p3, p4));
     }
 
@@ -55,17 +55,11 @@ public class FloatUtil {
 
     public static FloatType pow(FloatType base, FloatType exponent) {
         if (!base.isDetermined() || !exponent.isDetermined()) return FloatType.TOP;
-        if (!DoubleUtil.canBoundPow(base.min(), base.max(), base.isConstant(),
-                exponent.min(), exponent.max(), exponent.isConstant())) return FloatType.ALL;
-
-        final float p1 = (float) Math.pow(base.min(), exponent.min());
-        final float p2 = (float) Math.pow(base.min(), exponent.max());
-        final float p3 = (float) Math.pow(base.max(), exponent.min());
-        final float p4 = (float) Math.pow(base.max(), exponent.max());
-        // An even positive integer power has an interior minimum at zero.
-        final boolean zeroMinimum = exponent.isConstant() && exponent.min() > 0.0f && exponent.min() % 2.0f == 0.0f
-                && base.min() <= 0.0f && base.max() >= 0.0f;
-        return of(zeroMinimum ? 0.0f : min4(p1, p2, p3, p4), max4(p1, p2, p3, p4));
+        final var bounds = new PowerRange(base.min(), base.max(), exponent.min(), exponent.max(), Float.PRECISION);
+        final float min = (float) bounds.min();
+        final float max = (float) bounds.max();
+        if (min == Float.NEGATIVE_INFINITY && max == Float.POSITIVE_INFINITY) return FloatType.ALL;
+        return of(min, max);
     }
 
     public static FloatType min(FloatType first, FloatType second) {
@@ -113,19 +107,20 @@ public class FloatUtil {
     }
 
     private static float lerpFinite(float alpha, float start, float end) {
-        return start + lerpProduct(alpha, end - start);
+        return start + intervalProduct(alpha, end - start);
     }
 
     private static float lerpInfinite(float alpha, float start, float end) {
-        final float first = lerpProduct(1.0f - alpha, start);
-        final float second = lerpProduct(alpha, end);
+        final float first = intervalProduct(1.0f - alpha, start);
+        final float second = intervalProduct(alpha, end);
         if (!Float.isInfinite(first) || !Float.isInfinite(second)) return first + second;
         if (alpha <= 0.0f) return end > start ? Float.NEGATIVE_INFINITY : Float.POSITIVE_INFINITY;
         if (alpha >= 1.0f) return end > start ? Float.POSITIVE_INFINITY : Float.NEGATIVE_INFINITY;
         return Float.NaN;
     }
 
-    private static float lerpProduct(float first, float second) {
+    // Vanilla's interval arithmetic treats zero times an infinite bound as zero.
+    private static float intervalProduct(float first, float second) {
         return first != 0.0f && second != 0.0f ? first * second : 0.0f;
     }
 

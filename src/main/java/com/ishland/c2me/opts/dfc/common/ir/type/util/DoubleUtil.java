@@ -16,10 +16,10 @@ public class DoubleUtil {
 
     public static DoubleType mul(DoubleType first, DoubleType second) {
         if (!first.isDetermined() || !second.isDetermined()) return DoubleType.TOP;
-        double p1 = first.min() * second.min();
-        double p2 = first.min() * second.max();
-        double p3 = first.max() * second.min();
-        double p4 = first.max() * second.max();
+        final double p1 = intervalProduct(first.min(), second.min());
+        final double p2 = intervalProduct(first.min(), second.max());
+        final double p3 = intervalProduct(first.max(), second.min());
+        final double p4 = intervalProduct(first.max(), second.max());
         return of(min4(p1, p2, p3, p4), max4(p1, p2, p3, p4));
     }
 
@@ -55,35 +55,11 @@ public class DoubleUtil {
 
     public static DoubleType pow(DoubleType base, DoubleType exponent) {
         if (!base.isDetermined() || !exponent.isDetermined()) return DoubleType.TOP;
-        if (!canBoundPow(base.min(), base.max(), base.isConstant(),
-                exponent.min(), exponent.max(), exponent.isConstant())) return DoubleType.ALL;
-
-        final double p1 = Math.pow(base.min(), exponent.min());
-        final double p2 = Math.pow(base.min(), exponent.max());
-        final double p3 = Math.pow(base.max(), exponent.min());
-        final double p4 = Math.pow(base.max(), exponent.max());
-        // An even positive integer power has an interior minimum at zero.
-        final boolean zeroMinimum = exponent.isConstant() && exponent.min() > 0.0 && exponent.min() % 2.0 == 0.0
-                && base.min() <= 0.0 && base.max() >= 0.0;
-        return of(zeroMinimum ? 0.0 : min4(p1, p2, p3, p4), max4(p1, p2, p3, p4));
-    }
-
-    // The same domain checks apply to f32 bounds widened exactly to f64.
-    static boolean canBoundPow(double baseMin, double baseMax, boolean constantBase,
-                               double exponentMin, double exponentMax, boolean constantExponent) {
-        if (constantBase && constantExponent) return true;
-        if (constantExponent && Double.isFinite(exponentMin)) {
-            if (exponentMin == 0.0) return true;
-            // Negative powers across zero can have poles of either sign.
-            if (exponentMin < 0.0 && baseMin <= 0.0 && baseMax >= 0.0) return false;
-            if (baseMin >= 0.0) return true;
-            // A nonintegral exponent with a negative base may produce NaN.
-            return exponentMin == Math.rint(exponentMin);
-        }
-        // For positive bases, extrema occur at the four corners. The interior
-        // case Math.pow(1, +/-infinity) can still produce NaN.
-        return baseMin > 0.0 && !(baseMin <= 1.0 && baseMax >= 1.0
-                && (Double.isInfinite(exponentMin) || Double.isInfinite(exponentMax)));
+        final var bounds = new PowerRange(base.min(), base.max(), exponent.min(), exponent.max(), Double.PRECISION);
+        final double min = bounds.min();
+        final double max = bounds.max();
+        if (min == Double.NEGATIVE_INFINITY && max == Double.POSITIVE_INFINITY) return DoubleType.ALL;
+        return of(min, max);
     }
 
     public static DoubleType min(DoubleType first, DoubleType second) {
@@ -94,6 +70,11 @@ public class DoubleUtil {
     public static DoubleType max(DoubleType first, DoubleType second) {
         if (!first.isDetermined() || !second.isDetermined()) return DoubleType.TOP;
         return of(Math.max(first.min(), second.min()), Math.max(first.max(), second.max()));
+    }
+
+    // Vanilla's interval arithmetic treats zero times an infinite bound as zero.
+    private static double intervalProduct(double first, double second) {
+        return first != 0.0 && second != 0.0 ? first * second : 0.0;
     }
 
     private static DoubleType of(double min, double max) {
