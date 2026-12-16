@@ -1,9 +1,6 @@
 package com.ishland.c2me.opts.dfc.common.ir.type.util;
 
 import com.ishland.c2me.opts.dfc.common.ir.graph.IrGraph;
-import com.ishland.c2me.opts.dfc.common.ir.node.mir.value.constant.DoubleConstantNode;
-import com.ishland.c2me.opts.dfc.common.ir.node.mir.value.constant.FloatConstantNode;
-import com.ishland.c2me.opts.dfc.common.ir.node.mir.value.operator.FPConvertNode;
 import com.ishland.c2me.opts.dfc.common.ir.type.IrType;
 import com.ishland.c2me.opts.dfc.common.ir.type.MemoryValueType;
 import com.ishland.c2me.opts.dfc.common.ir.type.mir.DoubleType;
@@ -31,16 +28,6 @@ public final class TypeUtil {
         return switch (lower) {
             case FloatType lo when higher instanceof FloatType hi -> lo.max() < hi.min();
             case DoubleType lo when higher instanceof DoubleType hi -> lo.max() < hi.min();
-            default -> false;
-        };
-    }
-
-    /// Recognizes producers that exclude NaN from the value they produce.
-    public static boolean isKnownNonNaN(IrGraph graph, int id) {
-        return switch (graph.getNode(id)) {
-            case FloatConstantNode(float value) -> !Float.isNaN(value);
-            case DoubleConstantNode(double value) -> !Double.isNaN(value);
-            case FPConvertNode.I2F, FPConvertNode.I2D -> true;
             default -> false;
         };
     }

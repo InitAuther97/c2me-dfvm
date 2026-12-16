@@ -9,12 +9,13 @@ import com.ishland.c2me.opts.dfc.common.ir.node.mir.value.constant.DoubleConstan
 import com.ishland.c2me.opts.dfc.common.ir.node.mir.value.constant.FloatConstantNode;
 import com.ishland.c2me.opts.dfc.common.ir.node.mir.value.operator.DivFPNode;
 import com.ishland.c2me.opts.dfc.common.ir.node.mir.value.operator.FPBinaryOp;
-import com.ishland.c2me.opts.dfc.common.ir.node.mir.value.operator.MulFPNode;
 import com.ishland.c2me.opts.dfc.common.ir.node.mir.value.operator.SqrtFPNode;
 import com.ishland.c2me.opts.dfc.common.ir.phase.scalar.Canonicalizer;
 import com.ishland.c2me.opts.dfc.common.ir.type.IrType;
 import com.ishland.c2me.opts.dfc.common.ir.type.mir.DoubleType;
 import com.ishland.c2me.opts.dfc.common.ir.type.mir.FloatType;
+import com.ishland.c2me.opts.dfc.common.ir.type.util.DoubleUtil;
+import com.ishland.c2me.opts.dfc.common.ir.type.util.FloatUtil;
 import com.ishland.c2me.opts.dfc.common.ir.type.util.TypeUtil;
 import com.ishland.flowsched.util.Assertions;
 
@@ -43,77 +44,30 @@ public enum PowerFPNode implements HIRNode, FPBinaryOp {
         Assertions.assertTrue(operands.size() == 2, "PowerFPNode must have exactly two value operands");
         final IrType base = TypeUtil.getValueType(graph, operands.getInt(0));
         final IrType exponent = TypeUtil.getValueType(graph, operands.getInt(1));
-        if (!base.isDetermined() || !exponent.isDetermined()) return initialType();
         if (this == POWER_F && base instanceof FloatType b && exponent instanceof FloatType e) {
-            return computeRange(b.min(), b.max(), b.isConstant(), e.min(), e.max(), e.isConstant());
+            return FloatUtil.pow(b, e);
         }
         if (this == POWER_D && base instanceof DoubleType b && exponent instanceof DoubleType e) {
-            return computeRange(b.min(), b.max(), b.isConstant(), e.min(), e.max(), e.isConstant());
+            return DoubleUtil.pow(b, e);
         }
+        if (!base.isDetermined() || !exponent.isDetermined()) return initialType();
         throw new IllegalStateException(this + " operands must both be " + (this == POWER_F ? "f32" : "f64")
                 + ", got " + base + ", " + exponent);
     }
 
-    private IrType computeRange(double baseMin, double baseMax, boolean constantBase,
-                                 double exponentMin, double exponentMax, boolean constantExponent) {
-        final boolean isFloat = this == POWER_F;
-        final IrType all = isFloat ? FloatType.ALL : DoubleType.ALL;
-        if (!canBound(baseMin, baseMax, constantBase, exponentMin, exponentMax, constantExponent)) return all;
-
-        final double p1 = evaluate(baseMin, exponentMin, isFloat);
-        final double p2 = evaluate(baseMin, exponentMax, isFloat);
-        final double p3 = evaluate(baseMax, exponentMin, isFloat);
-        final double p4 = evaluate(baseMax, exponentMax, isFloat);
-        double min = Math.min(Math.min(p1, p2), Math.min(p3, p4));
-        final double max = Math.max(Math.max(p1, p2), Math.max(p3, p4));
-        if (Double.isNaN(min) || Double.isNaN(max)) return all;
-
-        // An even positive integer power has an interior minimum at zero.
-        if (constantExponent && exponentMin > 0.0 && exponentMin % 2.0 == 0.0
-                && baseMin <= 0.0 && baseMax >= 0.0) {
-            min = 0.0;
-        }
-        return isFloat ? FloatType.range((float) min, (float) max) : DoubleType.range(min, max);
-    }
-
-    private static boolean canBound(double baseMin, double baseMax, boolean constantBase,
-                                    double exponentMin, double exponentMax, boolean constantExponent) {
-        if (constantBase && constantExponent) return true;
-        if (constantExponent && Double.isFinite(exponentMin)) {
-            if (exponentMin == 0.0) return true;
-            // Negative powers across zero can have poles of either sign.
-            if (exponentMin < 0.0 && baseMin <= 0.0 && baseMax >= 0.0) return false;
-            if (baseMin >= 0.0) return true;
-            // A nonintegral exponent with a negative base may produce NaN.
-            return exponentMin == Math.rint(exponentMin);
-        }
-        // For positive bases, extrema occur at the four corners. The interior
-        // case Math.pow(1, +/-infinity) can still produce NaN.
-        return baseMin > 0.0 && !(baseMin <= 1.0 && baseMax >= 1.0
-                && (Double.isInfinite(exponentMin) || Double.isInfinite(exponentMax)));
-    }
-
-    private double evaluate(double base, double exponent, boolean isFloat) {
-        return isFloat ? evaluate32((float) base, (float) exponent) : evaluate64(base, exponent);
-    }
-
     @Override
-    public float evaluate32(float base, float exponent) {
+    public float fold32(float base, float exponent) {
         return (float) Math.pow(base, exponent);
     }
 
     @Override
-    public double evaluate64(double base, double exponent) {
+    public double fold64(double base, double exponent) {
         return Math.pow(base, exponent);
     }
 
     @Override
-    public boolean optimize(IrGraph graph, int id, Canonicalizer canonicalizer, GraphContext ctx) {
-        final int base = IrNode.data(graph, id, 0);
-        final int exponentId = IrNode.data(graph, id, 1);
-        final IrType baseType = TypeUtil.getValueType(graph, base);
-        final IrType exponentType = TypeUtil.getValueType(graph, exponentId);
-        if (!baseType.isDetermined() || !exponentType.isDetermined()) return false;
+    public int simplify(IrGraph graph, int id, int base, int exponentId, IrType baseType, IrType exponentType) {
+        if (!baseType.isDetermined() || !exponentType.isDetermined()) return -1;
 
         final IrNode exponentNode = graph.getNode(exponentId);
         final boolean isFloat = this == POWER_F;
@@ -128,34 +82,30 @@ public enum PowerFPNode implements HIRNode, FPBinaryOp {
             exponent = value;
             baseMin = type.min();
         } else {
-            return false;
+            return -1;
         }
 
-        final int replacement;
         if (exponent == 0.0) {
-            replacement = graph.addNode(isFloat ? new FloatConstantNode(1.0F) : new DoubleConstantNode(1.0));
+            return graph.addNode(isFloat ? new FloatConstantNode(1.0F) : new DoubleConstantNode(1.0));
         } else if (exponent == 1.0) {
-            replacement = base;
+            return base;
         } else if (exponent == 2.0) {
-            replacement = addOperation(graph, isFloat ? MulFPNode.MUL_F : MulFPNode.MUL_D, base, base);
+            return addOperation(graph, PowNFPNode.SQUARE, base);
         } else if (exponent == 0.5 && baseMin > 0.0) {
             // Math.pow normalizes -0 to +0 here, while square root preserves -0.
-            replacement = addOperation(graph, isFloat ? SqrtFPNode.SQRT_F : SqrtFPNode.SQRT_D, base);
+            return addOperation(graph, isFloat ? SqrtFPNode.SQRT_F : SqrtFPNode.SQRT_D, base);
         } else if (exponent == -1.0 && isFloat) {
             // For finite nonzero f32 bases, a binary64 ulp of reciprocal error
             // cannot cross a binary32 rounding midpoint.
             final int one = graph.addNode(new FloatConstantNode(1.0F));
-            replacement = addOperation(graph, DivFPNode.DIV_F, one, base);
+            return addOperation(graph, DivFPNode.DIV_F, one, base);
         } else {
-            return false;
+            return -1;
         }
-
-        IrNode.transferDownstream(graph.getValue(), id, replacement, canonicalizer);
-        return true;
     }
 
-    private static int addOperation(IrGraph graph, IrNode operation, int... operands) {
-        final int node = graph.addNode(operation);
+    private int addOperation(IrGraph graph, IrNode operation, int... operands) {
+        final int node = graph.addNode(operation, initialType());
         for (int operand : operands) {
             graph.getValue().appendEdge(operand, node);
         }

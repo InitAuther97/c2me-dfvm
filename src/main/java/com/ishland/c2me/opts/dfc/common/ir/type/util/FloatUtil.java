@@ -25,7 +25,21 @@ public class FloatUtil {
 
     public static FloatType div(FloatType first, FloatType second) {
         if (!first.isDetermined() || !second.isDetermined()) return FloatType.TOP;
-        if (second.min() <= 0.0f && second.max() >= 0.0f) return FloatType.ALL; // divisor may be zero
+        if (second.min() <= 0.0f && second.max() >= 0.0f) {
+            if (second.isConstant()) return FloatType.ALL;
+            if (first.isConstant() && first.min() == 0.0f) return first;
+            if (second.min() < 0.0f && second.max() > 0.0f) return FloatType.ALL;
+            if (first.min() < 0.0f && first.max() > 0.0f) return FloatType.ALL;
+
+            // Normalize the divisor to (0, bound] and take the limit from above.
+            final boolean positive = second.min() == 0.0f;
+            final float bound = positive ? second.max() : -second.min();
+            final float min = positive ? first.min() : -first.max();
+            final float max = positive ? first.max() : -first.min();
+            if (min == max && Float.isInfinite(min)) return FloatType.constant(min);
+            return FloatType.range(min < 0.0f ? Float.NEGATIVE_INFINITY : min / bound,
+                    max > 0.0f ? Float.POSITIVE_INFINITY : max / bound);
+        }
         float q1 = first.min() / second.min();
         float q2 = first.min() / second.max();
         float q3 = first.max() / second.min();
@@ -37,6 +51,21 @@ public class FloatUtil {
         if (!input.isDetermined()) return FloatType.TOP;
         if (input.min() < 0.0f) return FloatType.ALL; // NaN possible
         return of((float) Math.sqrt(input.min()), (float) Math.sqrt(input.max()));
+    }
+
+    public static FloatType pow(FloatType base, FloatType exponent) {
+        if (!base.isDetermined() || !exponent.isDetermined()) return FloatType.TOP;
+        if (!DoubleUtil.canBoundPow(base.min(), base.max(), base.isConstant(),
+                exponent.min(), exponent.max(), exponent.isConstant())) return FloatType.ALL;
+
+        final float p1 = (float) Math.pow(base.min(), exponent.min());
+        final float p2 = (float) Math.pow(base.min(), exponent.max());
+        final float p3 = (float) Math.pow(base.max(), exponent.min());
+        final float p4 = (float) Math.pow(base.max(), exponent.max());
+        // An even positive integer power has an interior minimum at zero.
+        final boolean zeroMinimum = exponent.isConstant() && exponent.min() > 0.0f && exponent.min() % 2.0f == 0.0f
+                && base.min() <= 0.0f && base.max() >= 0.0f;
+        return of(zeroMinimum ? 0.0f : min4(p1, p2, p3, p4), max4(p1, p2, p3, p4));
     }
 
     public static FloatType min(FloatType first, FloatType second) {

@@ -9,6 +9,7 @@ import com.ishland.c2me.opts.dfc.common.ir.node.mir.value.constant.FloatConstant
 import com.ishland.c2me.opts.dfc.common.ir.phase.scalar.Canonicalizer;
 import com.ishland.c2me.opts.dfc.common.ir.type.IrType;
 import com.ishland.c2me.opts.dfc.common.ir.type.mir.FloatType;
+import com.ishland.c2me.opts.dfc.common.ir.type.util.TypeUtil;
 import com.ishland.c2me.opts.dfc.common.util.Immutable;
 
 import java.util.Arrays;
@@ -166,9 +167,62 @@ public record SplineNode(
         return FloatType.TOP;
     }
 
+    /// Mirrors Vanilla's Spline.Implementation.getRange() in one pass over the knots.
     @Override
     public IrType compute(IrGraph graph, int id, GraphContext ctx) {
-        return null;
+        final var operands = graph.getValue().getOperands(id);
+        if (!(TypeUtil.getValueType(graph, operands.getInt(0)) instanceof FloatType coordinate)
+                || !coordinate.isDetermined()) return FloatType.TOP;
+
+        int slot = 1;
+        float prevMin = values[0], prevMax = values[0];
+        if (hasChild(0)) {
+            if (!(TypeUtil.getValueType(graph, operands.getInt(slot++)) instanceof FloatType child)
+                    || !child.isDetermined()) return FloatType.TOP;
+            prevMin = child.min();
+            prevMax = child.max();
+        }
+
+        // Extrapolate from the original knot bounds, even when both ends share one knot.
+        float min = prevMin, max = prevMax;
+        if (derivatives[0] != 0.0f && coordinate.min() < locations[0]) {
+            final float delta = derivatives[0] * (coordinate.min() - locations[0]);
+            min = Math.min(min, prevMin + delta);
+            max = Math.max(max, prevMax + delta);
+        }
+
+        final int last = size() - 1;
+        for (int i = 1; i <= last; i++) {
+            float knotMin = values[i], knotMax = values[i];
+            if (hasChild(i)) {
+                if (!(TypeUtil.getValueType(graph, operands.getInt(slot++)) instanceof FloatType child)
+                        || !child.isDetermined()) return FloatType.TOP;
+                knotMin = child.min();
+                knotMax = child.max();
+            }
+            min = Math.min(min, knotMin);
+            max = Math.max(max, knotMax);
+
+            // The Hermite correction is weighted by t * (1 - t), at most 1/4.
+            if (derivatives[i - 1] != 0.0f || derivatives[i] != 0.0f) {
+                final float width = locations[i] - locations[i - 1];
+                final float left = derivatives[i - 1] * width;
+                final float right = derivatives[i] * width;
+                final float minCorrection = Math.min(left - knotMax + prevMin, -right + knotMin - prevMax);
+                final float maxCorrection = Math.max(left - knotMin + prevMax, -right + knotMax - prevMin);
+                min = Math.min(min, Math.min(prevMin, knotMin) + 0.25f * minCorrection);
+                max = Math.max(max, Math.max(prevMax, knotMax) + 0.25f * maxCorrection);
+            }
+            prevMin = knotMin;
+            prevMax = knotMax;
+        }
+
+        if (derivatives[last] != 0.0f && coordinate.max() > locations[last]) {
+            final float delta = derivatives[last] * (coordinate.max() - locations[last]);
+            min = Math.min(min, prevMin + delta);
+            max = Math.max(max, prevMax + delta);
+        }
+        return min <= max ? FloatType.range(min, max) : FloatType.ALL;
     }
 
     @Override

@@ -5,7 +5,6 @@ import com.ishland.c2me.opts.dfc.common.ir.export.GraphBuilder;
 import com.ishland.c2me.opts.dfc.common.ir.graph.IrGraph;
 import com.ishland.c2me.opts.dfc.common.ir.node.IrNode;
 import com.ishland.c2me.opts.dfc.common.ir.node.mir.value.ValueOpNode;
-import com.ishland.c2me.opts.dfc.common.ir.phase.scalar.Canonicalizer;
 import com.ishland.c2me.opts.dfc.common.ir.type.IrType;
 import com.ishland.c2me.opts.dfc.common.ir.type.mir.FloatType;
 import com.ishland.c2me.opts.dfc.common.ir.type.util.TypeUtil;
@@ -24,15 +23,10 @@ public enum AbsFPNode implements ValueOpNode, FPUnaryOp {
         final var input = (FloatType) TypeUtil.getValueType(graph, IrNode.data(graph, id, 0));
         if (!input.isDetermined()) return FloatType.TOP;
 
-        final float first = evaluate32(input.min());
-        final float last = evaluate32(input.max());
+        final float first = fold32(input.min());
+        final float last = fold32(input.max());
         final float min = input.min() <= 0.0F && input.max() >= 0.0F ? 0.0F : Math.min(first, last);
         return FloatType.range(min, Math.max(first, last));
-    }
-
-    @Override
-    public boolean optimize(IrGraph graph, int id, Canonicalizer canonicalizer, GraphContext ctx) {
-        return false;
     }
 
     @Override
@@ -45,12 +39,12 @@ public enum AbsFPNode implements ValueOpNode, FPUnaryOp {
     }
 
     @Override
-    public float evaluate32(float input) {
+    public float fold32(float input) {
         return Math.abs(input);
     }
 
     @Override
-    public double evaluate64(double input) {
+    public double fold64(double input) {
         return Math.abs(input);
     }
 }

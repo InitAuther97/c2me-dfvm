@@ -42,30 +42,25 @@ public enum SqueezeFPNode implements HIRNode, FPUnaryOp {
             case FloatType type -> {
                 Assertions.assertTrue(type.min() >= -1.0f && type.max() <= 1.0f,
                         "SqueezeFPNode input range must fit in [-1, 1]");
-                yield FloatType.range(evaluate32(type.min()), evaluate32(type.max()));
+                yield FloatType.range(fold32(type.min()), fold32(type.max()));
             }
             case DoubleType type -> {
                 Assertions.assertTrue(type.min() >= -1.0 && type.max() <= 1.0,
                         "SqueezeFPNode input range must fit in [-1, 1]");
-                yield DoubleType.range(evaluate64(type.min()), evaluate64(type.max()));
+                yield DoubleType.range(fold64(type.min()), fold64(type.max()));
             }
             default -> throw new IllegalStateException("SqueezeFPNode operand must be f32 or f64, got " + input);
         };
     }
 
     @Override
-    public float evaluate32(float input) {
+    public float fold32(float input) {
         return input / 2.0f - ((input * input) * input) / 24.0f;
     }
 
     @Override
-    public double evaluate64(double input) {
+    public double fold64(double input) {
         return input / 2.0 - ((input * input) * input) / 24.0;
-    }
-
-    @Override
-    public boolean optimize(IrGraph graph, int id, Canonicalizer canonicalizer, GraphContext ctx) {
-        return false;
     }
 
     @Override

@@ -17,6 +17,7 @@ import com.ishland.c2me.opts.dfc.common.ir.node.hir.kernel.UnpackVolumeNode;
 import com.ishland.c2me.opts.dfc.common.ir.node.hir.spline.SplineNode;
 import com.ishland.c2me.opts.dfc.common.ir.node.hir.value.BeardifierNode;
 import com.ishland.c2me.opts.dfc.common.ir.node.hir.value.LerpNode;
+import com.ishland.c2me.opts.dfc.common.ir.node.hir.value.PowNFPNode;
 import com.ishland.c2me.opts.dfc.common.ir.node.hir.value.PowerFPNode;
 import com.ishland.c2me.opts.dfc.common.ir.node.hir.value.ScaleNegativeFPNode;
 import com.ishland.c2me.opts.dfc.common.ir.node.hir.value.SqueezeFPNode;
@@ -349,9 +350,11 @@ public class AstToIR {
         }
 
         final int left = mapFunction(binary.left(), mapped, coordinates);
+        // Keep zero divisors visible to DivFPNode's diagnostic and constant fold.
         if (type == BinaryOperationDensityFunction.Type.DIV
                 && !(binary.left() instanceof ConstantDensityFunction)
-                && binary.right() instanceof ConstantDensityFunction(float divisor)) {
+                && binary.right() instanceof ConstantDensityFunction(float divisor)
+                && divisor != 0.0F) {
             return addNode(MulFPNode.MUL_F, left, addNode(new FloatConstantNode(1.0F / divisor)));
         }
         final int right = mapFunction(binary.right(), mapped, coordinates);
@@ -643,11 +646,11 @@ public class AstToIR {
     }
 
     private int squareFloat(int input) {
-        return addNode(MulFPNode.MUL_F, input, input);
+        return addNode(PowNFPNode.SQUARE, FloatType.TOP, input);
     }
 
     private int cubeFloat(int input) {
-        return addNode(MulFPNode.MUL_F, squareFloat(input), input);
+        return addNode(PowNFPNode.CUBE, FloatType.TOP, input);
     }
 
     private int reciprocalFloat(int input) {

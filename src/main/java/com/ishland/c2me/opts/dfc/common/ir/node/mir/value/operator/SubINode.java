@@ -3,16 +3,13 @@ package com.ishland.c2me.opts.dfc.common.ir.node.mir.value.operator;
 import com.ishland.c2me.opts.dfc.common.ir.GraphContext;
 import com.ishland.c2me.opts.dfc.common.ir.export.GraphBuilder;
 import com.ishland.c2me.opts.dfc.common.ir.graph.IrGraph;
-import com.ishland.c2me.opts.dfc.common.ir.node.IrNode;
-import com.ishland.c2me.opts.dfc.common.ir.node.mir.value.ValueOpNode;
-import com.ishland.c2me.opts.dfc.common.ir.node.mir.value.constant.IntConstantNode;
 import com.ishland.c2me.opts.dfc.common.ir.phase.scalar.Canonicalizer;
 import com.ishland.c2me.opts.dfc.common.ir.type.mir.IntegerType;
 import com.ishland.c2me.opts.dfc.common.ir.type.IrType;
 import com.ishland.c2me.opts.dfc.common.ir.type.util.IntUtil;
 import com.ishland.c2me.opts.dfc.common.ir.type.util.TypeUtil;
 
-public enum SubINode implements ValueOpNode, IntCommonOp {
+public enum SubINode implements IntBinaryOp {
     SUB_I;
 
     @Override
@@ -29,27 +26,8 @@ public enum SubINode implements ValueOpNode, IntCommonOp {
     }
 
     @Override
-    public boolean optimize(IrGraph graph, int id, Canonicalizer canonicalizer, GraphContext ctx) {
-        final var edges = graph.getValue();
-        final var operands = edges.getOperands(id);
-        final int lhs = operands.getInt(0), rhs = operands.getInt(1);
-        final var lType = (IntegerType) TypeUtil.getValueType(graph, lhs);
-        final var rType = (IntegerType) TypeUtil.getValueType(graph, rhs);
-        // Do constant folding
-        if (rType.isConstant()) {
-            if (lType.isConstant()) {
-                // (con1 - con2) folds into con3
-                final int result = lType.min() - rType.min();
-                final int con = graph.addNode(new IntConstantNode(result));
-                IrNode.transferDownstream(edges, id, con, canonicalizer);
-                return true;
-            }
-            if (rType.min() == 0) {
-                IrNode.transferDownstream(edges, id, lhs, canonicalizer);
-                return true;
-            }
-        }
-        return false;
+    public int simplify(IrGraph graph, int lhs, int rhs, IntegerType left, IntegerType right, Canonicalizer canonicalizer) {
+        return right.isConstant() && right.min() == 0 ? lhs : -1;
     }
 
     @Override
@@ -58,7 +36,7 @@ public enum SubINode implements ValueOpNode, IntCommonOp {
     }
 
     @Override
-    public int evaluate(int left, int right) {
+    public int fold(int left, int right) {
         return left - right;
     }
 

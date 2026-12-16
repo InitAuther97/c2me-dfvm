@@ -4,7 +4,6 @@ import com.ishland.c2me.opts.dfc.common.ir.GraphContext;
 import com.ishland.c2me.opts.dfc.common.ir.export.GraphBuilder;
 import com.ishland.c2me.opts.dfc.common.ir.graph.IrGraph;
 import com.ishland.c2me.opts.dfc.common.ir.node.mir.value.ValueOpNode;
-import com.ishland.c2me.opts.dfc.common.ir.phase.scalar.Canonicalizer;
 import com.ishland.c2me.opts.dfc.common.ir.type.mir.DoubleType;
 import com.ishland.c2me.opts.dfc.common.ir.type.mir.FloatType;
 import com.ishland.c2me.opts.dfc.common.ir.type.IrType;
@@ -32,7 +31,7 @@ public enum RoundFPNode implements ValueOpNode, FPUnaryOp {
     }
 
     @Override
-    public float evaluate32(float input) {
+    public float fold32(float input) {
         return switch(roundingMode) {
             case 0 -> (float) Math.floor(input);
             case 1 -> (float) Math.ceil(input);
@@ -44,7 +43,7 @@ public enum RoundFPNode implements ValueOpNode, FPUnaryOp {
     }
 
     @Override
-    public double evaluate64(double input) {
+    public double fold64(double input) {
         return switch(roundingMode) {
             case 0 -> Math.floor(input);
             case 1 -> Math.ceil(input);
@@ -70,16 +69,11 @@ public enum RoundFPNode implements ValueOpNode, FPUnaryOp {
             return initialType();
         if (isFloat) {
             final var f32 = (FloatType) in;
-            return FloatType.range(evaluate32(f32.min()), evaluate32(f32.max()));
+            return FloatType.range(fold32(f32.min()), fold32(f32.max()));
         } else {
             final var f64 = (DoubleType) in;
-            return DoubleType.range(evaluate64(f64.min()), evaluate64(f64.max()));
+            return DoubleType.range(fold64(f64.min()), fold64(f64.max()));
         }
-    }
-
-    @Override
-    public boolean optimize(IrGraph graph, int id, Canonicalizer canonicalizer, GraphContext ctx) {
-        return false;
     }
 
     @Override

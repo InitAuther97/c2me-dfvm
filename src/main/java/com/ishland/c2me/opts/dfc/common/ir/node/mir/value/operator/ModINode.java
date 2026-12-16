@@ -3,21 +3,18 @@ package com.ishland.c2me.opts.dfc.common.ir.node.mir.value.operator;
 import com.ishland.c2me.opts.dfc.common.ir.GraphContext;
 import com.ishland.c2me.opts.dfc.common.ir.export.GraphBuilder;
 import com.ishland.c2me.opts.dfc.common.ir.graph.IrGraph;
-import com.ishland.c2me.opts.dfc.common.ir.node.IrNode;
-import com.ishland.c2me.opts.dfc.common.ir.node.mir.value.ValueOpNode;
-import com.ishland.c2me.opts.dfc.common.ir.node.mir.value.constant.IntConstantNode;
-import com.ishland.c2me.opts.dfc.common.ir.phase.scalar.Canonicalizer;
 import com.ishland.c2me.opts.dfc.common.ir.type.mir.IntegerType;
 import com.ishland.c2me.opts.dfc.common.ir.type.IrType;
 import com.ishland.c2me.opts.dfc.common.ir.type.util.IntUtil;
 import com.ishland.c2me.opts.dfc.common.ir.type.util.TypeUtil;
+import com.ishland.c2me.opts.dfc.common.util.Logging;
 
 /// Integer remainder with the rounding mode chosen per node instance,
 /// mirroring {@link DivINode}: truncating remainder follows the dividend's
 /// sign, flooring remainder follows the divisor's, and ceiling remainder is
 /// opposite to the divisor's. A divisor that may be zero degrades to
 /// {@link IntegerType#BOT}.
-public enum ModINode implements ValueOpNode, IntCommonOp {
+public enum ModINode implements IntBinaryOp {
     MOD_TRUNC(IntUtil.Rounding.TRUNC),
     MOD_FLOOR(IntUtil.Rounding.FLOOR),
     MOD_CEIL(IntUtil.Rounding.CEIL);
@@ -42,23 +39,16 @@ public enum ModINode implements ValueOpNode, IntCommonOp {
     }
 
     @Override
-    public boolean optimize(IrGraph graph, int id, Canonicalizer canonicalizer, GraphContext ctx) {
-        final var type = (IntegerType) TypeUtil.getValueType(graph, id);
-        if (!type.isConstant()) {
-            return false;
-        }
-        final int constant = graph.addNode(new IntConstantNode(type.min()));
-        IrNode.transferDownstream(graph.getValue(), id, constant, canonicalizer);
-        return true;
-    }
-
-    @Override
     public void export(IrGraph graph, int id, GraphBuilder builder) {
 
     }
 
     @Override
-    public int evaluate(int left, int right) {
+    public int fold(int left, int right) {
+        if (right == 0) {
+            Logging.logger().error("Integer remainder by zero in {} ({} % 0). Folding result to zero.", this, left);
+            return 0;
+        }
         return (int) rounding.remainder(left, right);
     }
 

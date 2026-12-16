@@ -4,7 +4,6 @@ import com.ishland.c2me.opts.dfc.common.ir.GraphContext;
 import com.ishland.c2me.opts.dfc.common.ir.export.GraphBuilder;
 import com.ishland.c2me.opts.dfc.common.ir.graph.IrGraph;
 import com.ishland.c2me.opts.dfc.common.ir.node.mir.value.ValueOpNode;
-import com.ishland.c2me.opts.dfc.common.ir.phase.scalar.Canonicalizer;
 import com.ishland.c2me.opts.dfc.common.ir.type.IrType;
 import com.ishland.c2me.opts.dfc.common.ir.type.mir.DoubleType;
 import com.ishland.c2me.opts.dfc.common.ir.type.mir.FloatType;
@@ -26,16 +25,11 @@ public enum SigNumFPNode implements ValueOpNode, FPUnaryOp {
         if (!input.isDetermined()) return initialType();
         if (this == SIGNUM_D) {
             final var type = (DoubleType) input;
-            return DoubleType.range(evaluate64(type.min()), evaluate64(type.max()));
+            return DoubleType.range(fold64(type.min()), fold64(type.max()));
         } else {
             final var type = (FloatType) input;
-            return FloatType.range(evaluate32(type.min()), evaluate32(type.max()));
+            return FloatType.range(fold32(type.min()), fold32(type.max()));
         }
-    }
-
-    @Override
-    public boolean optimize(IrGraph graph, int id, Canonicalizer canonicalizer, GraphContext ctx) {
-        return false;
     }
 
     @Override
@@ -48,12 +42,12 @@ public enum SigNumFPNode implements ValueOpNode, FPUnaryOp {
     }
 
     @Override
-    public float evaluate32(float input) {
+    public float fold32(float input) {
         return Math.signum(input);
     }
 
     @Override
-    public double evaluate64(double input) {
+    public double fold64(double input) {
         return Math.signum(input);
     }
 }

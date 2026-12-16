@@ -54,16 +54,16 @@ public enum PowNFPNode implements HIRNode, FPUnaryOp {
         }
         return switch (input) {
             case FloatType type -> {
-                final float first = evaluate32(type.min());
-                final float last = evaluate32(type.max());
+                final float first = fold32(type.min());
+                final float last = fold32(type.max());
                 final float min = (times & 1) == 0 && type.min() <= 0.0f && type.max() >= 0.0f
                         ? 0.0f : Math.min(first, last);
                 final float max = Math.max(first, last);
                 yield FloatType.range(min, max);
             }
             case DoubleType type -> {
-                final double first = evaluate64(type.min());
-                final double last = evaluate64(type.max());
+                final double first = fold64(type.min());
+                final double last = fold64(type.max());
                 final double min = (times & 1) == 0 && type.min() <= 0.0 && type.max() >= 0.0
                         ? 0.0 : Math.min(first, last);
                 final double max = Math.max(first, last);
@@ -74,7 +74,7 @@ public enum PowNFPNode implements HIRNode, FPUnaryOp {
     }
 
     @Override
-    public float evaluate32(float input) {
+    public float fold32(float input) {
         float result = input;
         for (int i = 1; i < times; i++) {
             result *= input;
@@ -83,17 +83,12 @@ public enum PowNFPNode implements HIRNode, FPUnaryOp {
     }
 
     @Override
-    public double evaluate64(double input) {
+    public double fold64(double input) {
         double result = input;
         for (int i = 1; i < times; i++) {
             result *= input;
         }
         return result;
-    }
-
-    @Override
-    public boolean optimize(IrGraph graph, int id, Canonicalizer canonicalizer, GraphContext ctx) {
-        return false;
     }
 
     @Override

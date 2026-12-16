@@ -3,14 +3,12 @@ package com.ishland.c2me.opts.dfc.common.ir.node.mir.value.operator;
 import com.ishland.c2me.opts.dfc.common.ir.GraphContext;
 import com.ishland.c2me.opts.dfc.common.ir.export.GraphBuilder;
 import com.ishland.c2me.opts.dfc.common.ir.graph.IrGraph;
-import com.ishland.c2me.opts.dfc.common.ir.node.mir.value.ValueOpNode;
-import com.ishland.c2me.opts.dfc.common.ir.phase.scalar.Canonicalizer;
 import com.ishland.c2me.opts.dfc.common.ir.type.mir.IntegerType;
 import com.ishland.c2me.opts.dfc.common.ir.type.IrType;
 import com.ishland.c2me.opts.dfc.common.ir.type.util.IntUtil;
 import com.ishland.c2me.opts.dfc.common.ir.type.util.TypeUtil;
 
-public enum MulINode implements ValueOpNode, IntAddMulCommonOp {
+public enum MulINode implements IntAddMulCommonOp {
     MUL_I;
 
     @Override
@@ -32,20 +30,8 @@ public enum MulINode implements ValueOpNode, IntAddMulCommonOp {
     }
 
     @Override
-    public int evaluate(int left, int right) {
+    public int fold(int left, int right) {
         return left * right;
-    }
-
-    @Override
-    public boolean optimize(IrGraph graph, int id, Canonicalizer canonicalizer, GraphContext ctx) {
-        final var edges = graph.getValue();
-        final var operands = edges.getOperands(id);
-        final int lhs = operands.getInt(0);
-        final int rhs = operands.getInt(1);
-
-        return foldConstant(graph, edges, id, lhs, rhs, canonicalizer) ||
-                convertToLeftSpine(graph, edges, id, lhs, rhs, canonicalizer) ||
-                foldPartialConstant(graph, edges, id, lhs, rhs);
     }
 
     @Override

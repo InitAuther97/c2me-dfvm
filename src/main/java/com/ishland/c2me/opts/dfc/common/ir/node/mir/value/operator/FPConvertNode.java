@@ -57,19 +57,13 @@ public enum FPConvertNode implements ValueOpNode, FPCommonOp {
     }
 
     @Override
-    public boolean optimize(IrGraph graph, int id, Canonicalizer canonicalizer, GraphContext ctx) {
-        final var operands = graph.getValue().getOperands(id);
-        Assertions.assertTrue(operands.size() == 1, "none or multiple operands are available");
-        final int operand = operands.getInt(0);
-        final var node = graph.getNode(operand);
-        if (node == F2D && this == D2F) {
-            final var upstreamOperands = graph.getValue().getOperands(operand);
-            Assertions.assertTrue(upstreamOperands.size() == 1, "none or multiple operands are available");
-            final int upstreamOperand = upstreamOperands.getInt(0);
-            IrNode.transferDownstream(graph.getValue(), id, upstreamOperand, canonicalizer);
-            return true;
+    public int foldOrSimplify(IrGraph graph, int id, Canonicalizer canonicalizer) {
+        // The conversion's computed result type already has the destination precision.
+        final int operand = IrNode.data(graph, id, 0);
+        if (this == D2F && graph.getNode(operand) == F2D) {
+            return IrNode.data(graph, operand, 0);
         }
-        return false;
+        return -1;
     }
 
     @Override

@@ -44,15 +44,15 @@ public record ScaleNegativeFPNode(double negativeFactor) implements HIRNode, FPU
     }
 
     private IrType computeRange(double inputMin, double inputMax, boolean isFloat) {
-        final double first = evaluate(inputMin, isFloat);
-        final double last = evaluate(inputMax, isFloat);
+        final double first = evaluateBound(inputMin, isFloat);
+        final double last = evaluateBound(inputMax, isFloat);
         double min = Math.min(first, last);
         double max = Math.max(first, last);
         if (inputMin < inputMax && inputMin <= 0.0 && inputMax >= 0.0) {
             // The two branches can have different slopes. Include their boundary
             // and both zero signs, which multiplication may reverse.
-            final double negativeZero = evaluate(-0.0, isFloat);
-            final double positiveZero = evaluate(0.0, isFloat);
+            final double negativeZero = evaluateBound(-0.0, isFloat);
+            final double positiveZero = evaluateBound(0.0, isFloat);
             min = Math.min(min, Math.min(negativeZero, positiveZero));
             max = Math.max(max, Math.max(negativeZero, positiveZero));
         }
@@ -61,33 +61,29 @@ public record ScaleNegativeFPNode(double negativeFactor) implements HIRNode, FPU
         return isFloat ? FloatType.range((float) min, (float) max) : DoubleType.range(min, max);
     }
 
-    private double evaluate(double input, boolean isFloat) {
-        return isFloat ? evaluate32((float) input) : evaluate64(input);
+    private double evaluateBound(double input, boolean isFloat) {
+        return isFloat ? fold32((float) input) : fold64(input);
     }
 
     @Override
-    public float evaluate32(float input) {
+    public float fold32(float input) {
         return input > 0.0f ? input : input * (float) negativeFactor;
     }
 
     @Override
-    public double evaluate64(double input) {
+    public double fold64(double input) {
         return input > 0.0 ? input : input * negativeFactor;
     }
 
     @Override
-    public boolean optimize(IrGraph graph, int id, Canonicalizer canonicalizer, GraphContext ctx) {
-        final int inputId = IrNode.data(graph, id, 0);
-        final IrType input = TypeUtil.getValueType(graph, inputId);
-        if (!input.isDetermined()) return false;
+    public int simplify(IrGraph graph, int operand, IrType input, Canonicalizer canonicalizer) {
+        if (!input.isDetermined()) return -1;
         final boolean nonnegative = switch (input) {
             case FloatType type -> type.min() >= 0.0f;
             case DoubleType type -> type.min() >= 0.0;
             default -> false;
         };
-        if (!nonnegative) return false;
-        IrNode.transferDownstream(graph.getValue(), id, inputId, canonicalizer);
-        return true;
+        return nonnegative ? operand : -1;
     }
 
     @Override
