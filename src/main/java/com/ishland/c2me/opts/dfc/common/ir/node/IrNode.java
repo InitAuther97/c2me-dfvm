@@ -16,8 +16,6 @@ import java.util.logging.Logger;
 ///
 public interface IrNode {
 
-    Logger LOGGER = Logger.getLogger("IrNode");
-
     /**
      * Compute an initial type for a node
      * @return initial type for a node

@@ -6,8 +6,7 @@ import com.ishland.c2me.opts.dfc.common.ir.node.mir.MIRNode;
 import com.ishland.c2me.opts.dfc.common.ir.type.FormalType;
 import com.ishland.c2me.opts.dfc.common.ir.type.IrType;
 import com.ishland.c2me.opts.dfc.common.ir.type.util.TypeUtil;
-
-import java.util.logging.Level;
+import com.ishland.c2me.opts.dfc.common.util.Logging;
 
 /// A ValueOpNode represents a value that can be computed.
 /// The computation is bound to its upstream cfg nodes.
@@ -18,12 +17,12 @@ public interface ValueOpNode extends MIRNode {
         type = TypeUtil.getValueType(type);
         if (type == FormalType.BOT) {
             final var error = new IllegalStateException("ValueNode produces FormalType.BOT");
-            LOGGER.log(Level.SEVERE, "ValueNode produces FormalType.BOT! Please check the IR graph.", error);
+            Logging.logger().error("ValueNode produces FormalType.BOT! Please check the IR graph.", error);
             throw error;
         }
         if (!type.isDetermined()) {
             final var error = new IllegalStateException("ValueNode produces non-determined type");
-            LOGGER.log(Level.SEVERE, "ValueNode produces non-determined type! Please check the IR graph.", error);
+            Logging.logger().error("ValueNode produces non-determined type! Please check the IR graph.", error);
             throw error;
         }
         return type;
