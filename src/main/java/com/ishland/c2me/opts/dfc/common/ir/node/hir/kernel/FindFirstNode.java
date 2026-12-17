@@ -49,17 +49,33 @@ public enum FindFirstNode implements HIRNode {
 
     @Override
     public IrType compute(IrGraph graph, int id, GraphContext ctx) {
-        final var bottom = (IntegerType) TypeUtil.getValueType(graph, IrNode.data(graph, id, BOTTOM_SLOT));
-        final var top = (IntegerType) TypeUtil.getValueType(graph, IrNode.data(graph, id, TOP_SLOT));
-        if (!bottom.isDetermined() || !top.isDetermined()) {
-            return null;
+        final var step = operandType(graph, id, STEP_SLOT);
+        final var bottom = operandType(graph, id, BOTTOM_SLOT);
+        final var top = operandType(graph, id, TOP_SLOT);
+        if (!step.isConstant() || step.min() == 0 || !bottom.isDetermined() || !top.isDetermined()) {
+            return IntegerType.TOP;
         }
-        return IntegerType.range(Math.min(bottom.min(), top.min()), Math.max(bottom.max(), top.max()));
+        // An empty scan returns its destination, even when the start lies beyond it.
+        return step.min() < 0
+                ? IntegerType.range(bottom.min(), Math.max(bottom.max(), top.max()))
+                : IntegerType.range(Math.min(bottom.min(), top.min()), top.max());
     }
 
     @Override
     public boolean optimize(IrGraph graph, int id, Canonicalizer canonicalizer, GraphContext ctx) {
-        return false;
+        final var step = operandType(graph, id, STEP_SLOT);
+        final var bottom = operandType(graph, id, BOTTOM_SLOT);
+        final var top = operandType(graph, id, TOP_SLOT);
+        if (!step.isConstant() || step.min() == 0 || !bottom.isDetermined() || !top.isDetermined()) return false;
+        // At equality even a successful probe can only return the destination.
+        if (top.max() > bottom.min()) return false;
+        final int destination = IrNode.data(graph, id, step.min() < 0 ? BOTTOM_SLOT : TOP_SLOT);
+        IrNode.transferDownstream(graph.getValue(), id, destination, canonicalizer);
+        return true;
+    }
+
+    private static IntegerType operandType(IrGraph graph, int id, int slot) {
+        return (IntegerType) TypeUtil.getValueType(graph, IrNode.data(graph, id, slot));
     }
 
     @Override

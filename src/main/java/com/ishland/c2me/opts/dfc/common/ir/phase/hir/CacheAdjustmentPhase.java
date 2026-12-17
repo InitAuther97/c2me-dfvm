@@ -5,6 +5,7 @@ import com.ishland.c2me.opts.dfc.common.ir.graph.IrGraph;
 import com.ishland.c2me.opts.dfc.common.ir.node.IrNode;
 import com.ishland.c2me.opts.dfc.common.ir.node.hir.CacheNode;
 import com.ishland.c2me.opts.dfc.common.ir.node.hir.kernel.FindFirstNode;
+import com.ishland.c2me.opts.dfc.common.ir.node.hir.kernel.InterpolatedNode;
 import com.ishland.c2me.opts.dfc.common.ir.node.hir.kernel.KernelInvokeNode;
 import com.ishland.c2me.opts.dfc.common.ir.node.hir.kernel.KernelNode;
 import com.ishland.c2me.opts.dfc.common.ir.node.mir.cfg.ConstantPoolNode;
@@ -68,6 +69,7 @@ public class CacheAdjustmentPhase implements HighTierPhase {
             if (node instanceof CacheNode || node instanceof KernelNode || node instanceof ConstantPoolNode) continue;
             cost += switch (node) {
                 case KernelInvokeNode ignored -> LOAD_COST;
+                case InterpolatedNode interpolated -> 8 * LOAD_COST + interpolated.getCost();
                 case FindFirstNode ignored -> SEARCH_COST;
                 default -> node.getCost();
             };

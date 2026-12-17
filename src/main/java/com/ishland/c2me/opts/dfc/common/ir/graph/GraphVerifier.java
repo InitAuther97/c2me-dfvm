@@ -10,6 +10,7 @@ import com.ishland.c2me.opts.dfc.common.ir.node.hir.CacheNode;
 import com.ishland.c2me.opts.dfc.common.ir.node.hir.group.GroupNode;
 import com.ishland.c2me.opts.dfc.common.ir.node.hir.kernel.FindFirstNode;
 import com.ishland.c2me.opts.dfc.common.ir.node.hir.kernel.ISTable;
+import com.ishland.c2me.opts.dfc.common.ir.node.hir.kernel.InterpolatedNode;
 import com.ishland.c2me.opts.dfc.common.ir.node.hir.kernel.IntervalSelectNode;
 import com.ishland.c2me.opts.dfc.common.ir.node.hir.kernel.KernelArgumentNode;
 import com.ishland.c2me.opts.dfc.common.ir.node.hir.kernel.KernelInvokeNode;
@@ -242,6 +243,8 @@ public final class GraphVerifier {
                 verifyKernelBody(graph, id, kernelOwner(graph, id));
             } else if (node == KernelInvokeNode.INVOKE) {
                 verifyKernelInvocation(graph, id, uniformity);
+            } else if (node instanceof InterpolatedNode interpolated) {
+                verifyInterpolated(graph, id, interpolated, uniformity);
             } else if (node instanceof IntervalSelectNode selection) {
                 verifyIntervalSelect(graph, id, selection, uniformity);
             } else if (node instanceof FindFirstNode search) {
@@ -326,6 +329,31 @@ public final class GraphVerifier {
                     "Invocation %d argument %d has the wrong type for %s", id, slot, callee.name());
             check(slot >= callee.uniformArgumentCount() || uniformity.isUniform(argument),
                     "Invocation %d argument %d must be uniform for %s", id, slot, callee.name());
+        }
+    }
+
+    private static void verifyInterpolated(IrGraph graph, int id, InterpolatedNode interpolated,
+                                           UniformityAnalysis uniformity) {
+        verifyKernelInvocation(graph, id, uniformity);
+        final int callee = IrNode.memory(graph, id, 0);
+        final KernelNode kernel = (KernelNode) graph.getNode(callee);
+        final var result = TypeUtil.getValueType(graph, callee);
+        check(result == FormalType.TOP || result instanceof FloatType,
+                "InterpolatedNode %d requires an f32 kernel", id);
+        check(kernel.parameterTypes().size() == 4 && kernel.uniformArgumentCount() == 1,
+                "InterpolatedNode %d requires a volume and three per-item offsets", id);
+        check(graph.getMemory().getUsages(id).isEmpty(), "InterpolatedNode %d produces only a value", id);
+
+        final IntList volume = graph.getValue().getOperands(IrNode.data(graph, id, 0));
+        for (int axis = 0; axis < 3; axis++) {
+            check(kernel.parameterTypes().get(axis + 1) instanceof IntegerType,
+                    "InterpolatedNode %d requires an i32 offset on axis %d", id, axis);
+            final int cellSize = axis == 1 ? interpolated.cellSizeY() : interpolated.cellSizeXz();
+            final boolean projected = isIntConstant(graph, volume.getInt(axis), 0)
+                    && isIntConstant(graph, volume.getInt(axis + 3), 0)
+                    && isIntConstant(graph, volume.getInt(axis + 6), 1);
+            check(projected || isIntConstant(graph, volume.getInt(axis + 6), cellSize),
+                    "InterpolatedNode %d needs cell stride %d or a projected axis at %d", id, cellSize, axis);
         }
     }
 

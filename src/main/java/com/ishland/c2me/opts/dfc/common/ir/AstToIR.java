@@ -6,6 +6,7 @@ import com.ishland.c2me.opts.dfc.common.ir.node.IrNode;
 import com.ishland.c2me.opts.dfc.common.ir.node.hir.CacheNode;
 import com.ishland.c2me.opts.dfc.common.ir.node.hir.kernel.FindFirstNode;
 import com.ishland.c2me.opts.dfc.common.ir.node.hir.kernel.ISTable;
+import com.ishland.c2me.opts.dfc.common.ir.node.hir.kernel.InterpolatedNode;
 import com.ishland.c2me.opts.dfc.common.ir.node.hir.kernel.IntervalSelectNode;
 import com.ishland.c2me.opts.dfc.common.ir.node.hir.kernel.KernelArgumentNode;
 import com.ishland.c2me.opts.dfc.common.ir.node.hir.kernel.KernelRootNode;
@@ -100,11 +101,8 @@ import java.util.Objects;
 /// Value types map to ordinary IR operations. A {@link KernelInvokeNode}
 /// samples the callee at an explicit work item supplied by the caller.
 /// A slice is a single invocation with one substituted
-/// coordinate; an interpolation samples the eight corners of the lane's
-/// containing cell with eight invocations and combines them with vanilla's
-/// lerp3. The invocation lowering batches invokes of the same callee into one
-/// volume fill with per-lane loads; bit-exactness with vanilla's bulk fill
-/// accumulation is intentionally dropped for interpolation.
+/// coordinate. An {@link InterpolatedNode} keeps the input kernel and cell
+/// geometry together until the HIR interpolation expansion pass.
 ///
 /// An {@link IntervalSelectNode} dispatches to branch kernels through an
 /// {@link ISTable}. It supplies the same launch and coordinate operands to
@@ -695,8 +693,8 @@ public class AstToIR {
                 final int relative = addNode(SubINode.SUB_I, coordinate, addNode(new IntConstantNode(from)));
                 final int range = addNode(new IntConstantNode(to - from));
                 final int tileIndex = addNode(DivINode.DIV_FLOOR, relative, range);
-                final int localCoordinate = addNode(SubINode.SUB_I, relative,
-                        addNode(MulINode.MUL_I, tileIndex, range));
+                // Keep the remainder explicit so range inference can bound it from the signed period.
+                final int localCoordinate = addNode(ModINode.MOD_FLOOR, relative, range);
                 final int reversed = addNode(SubINode.SUB_I, range, localCoordinate);
                 final int parity = addNode(ModINode.MOD_TRUNC, tileIndex, addNode(new IntConstantNode(2)));
                 final int even = addNode(TestINode.MIN_INCLUSIVE_MAX_INCLUSIVE, parity,
@@ -748,11 +746,7 @@ public class AstToIR {
         return invoke(buildKernel(function, launch), launch, slicedOffset);
     }
 
-    /// An interpolator samples the input at the eight corners of the lane's
-    /// containing cell and interpolates them with vanilla's lerp3. Each corner
-    /// is a per-item invocation (the cell origin and the in-cell position are
-    /// derived from the lane's coordinate); batching these invocations into a
-    /// single volume fill is the invocation lowering's job.
+    /// Build the uniform child launch here so nested kernels inherit projected axes.
     private int mapInterpolated(InterpolatedDensityFunction interpolated, Coordinates coordinates) {
         final int cellSizeXzNode = addNode(new IntConstantNode(interpolated.cellSizeXz()));
         final int cellSizeYNode = addNode(new IntConstantNode(interpolated.cellSizeY()));
@@ -762,41 +756,11 @@ public class AstToIR {
         final Launch launch = new Launch(interpolationAxis(parent.x(), cellSizeXzNode, one, two),
                 interpolationAxis(parent.y(), cellSizeYNode, one, two), interpolationAxis(parent.z(), cellSizeXzNode, one, two));
         final int callee = buildKernel(interpolated.input(), launch);
-        final int volume = packVolume(launch);
         final Point position = coordinates.position();
-
-        final int xInCell = addNode(ModINode.MOD_FLOOR, position.x(), cellSizeXzNode);
-        final int yInCell = addNode(ModINode.MOD_FLOOR, position.y(), cellSizeYNode);
-        final int zInCell = addNode(ModINode.MOD_FLOOR, position.z(), cellSizeXzNode);
-        final int cellX = addNode(SubINode.SUB_I, addNode(SubINode.SUB_I, position.x(), xInCell), launch.x().origin());
-        final int cellY = addNode(SubINode.SUB_I, addNode(SubINode.SUB_I, position.y(), yInCell), launch.y().origin());
-        final int cellZ = addNode(SubINode.SUB_I, addNode(SubINode.SUB_I, position.z(), zInCell), launch.z().origin());
-        final int nextX = addNode(AddINode.ADD_I, cellX, cellSizeXzNode);
-        final int nextY = addNode(AddINode.ADD_I, cellY, cellSizeYNode);
-        final int nextZ = addNode(AddINode.ADD_I, cellZ, cellSizeXzNode);
-
-        final int alphaX = floatDivide(xInCell, interpolated.cellSizeXz());
-        final int alphaY = floatDivide(yInCell, interpolated.cellSizeY());
-        final int alphaZ = floatDivide(zInCell, interpolated.cellSizeXz());
-
-        final int v000 = invoke(callee, volume, new Point(cellX, cellY, cellZ));
-        final int v100 = invoke(callee, volume, new Point(nextX, cellY, cellZ));
-        final int v010 = invoke(callee, volume, new Point(cellX, nextY, cellZ));
-        final int v110 = invoke(callee, volume, new Point(nextX, nextY, cellZ));
-        final int v001 = invoke(callee, volume, new Point(cellX, cellY, nextZ));
-        final int v101 = invoke(callee, volume, new Point(nextX, cellY, nextZ));
-        final int v011 = invoke(callee, volume, new Point(cellX, nextY, nextZ));
-        final int v111 = invoke(callee, volume, new Point(nextX, nextY, nextZ));
-
-        // MathHelper.lerp3: lerp(alphaZ, lerp2(alphaX, alphaY, lower),
-        // lerp2(alphaX, alphaY, upper))
-        final int lower = addNode(LerpNode.LERP, alphaY,
-                addNode(LerpNode.LERP, alphaX, v000, v100),
-                addNode(LerpNode.LERP, alphaX, v010, v110));
-        final int upper = addNode(LerpNode.LERP, alphaY,
-                addNode(LerpNode.LERP, alphaX, v001, v101),
-                addNode(LerpNode.LERP, alphaX, v011, v111));
-        return addNode(LerpNode.LERP, alphaZ, lower, upper);
+        final int result = addNode(new InterpolatedNode(interpolated.cellSizeXz(), interpolated.cellSizeY()),
+                packVolume(launch), position.x(), position.y(), position.z());
+        graph.getMemory().appendEdge(callee, result);
+        return result;
     }
 
     /// Covers both corners of every cell reached by the parent samples.
@@ -876,14 +840,6 @@ public class AstToIR {
         final int invoke = addNode(KernelInvokeNode.INVOKE, FloatType.TOP, arguments);
         graph.getMemory().appendEdge(callee, invoke);
         return invoke;
-    }
-
-    /// `(float) value / cellSize`, matching vanilla's float division of the
-    /// converted operands.
-    private int floatDivide(int value, int cellSize) {
-        return addNode(DivFPNode.DIV_F,
-                addNode(FPConvertNode.I2F, value),
-                addNode(new FloatConstantNode(cellSize)));
     }
 
     private int addNode(IrNode node, int... valueOperands) {
