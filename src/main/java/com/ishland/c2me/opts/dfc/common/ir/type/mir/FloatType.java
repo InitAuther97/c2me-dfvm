@@ -5,15 +5,15 @@ import com.ishland.c2me.opts.dfc.common.ir.type.TypeRegistry;
 import com.ishland.flowsched.util.Assertions;
 
 public class FloatType extends NumericType {
+    private static final byte TYPE_FLOAT = TypeRegistry.register(FloatType.class);
+
     public static final FloatType TOP = new FloatType(Float.POSITIVE_INFINITY, Float.NEGATIVE_INFINITY);
     public static final FloatType ALL = new FloatType(Float.NEGATIVE_INFINITY, Float.POSITIVE_INFINITY);
-
-    private static final byte TYPE_DOUBLE = TypeRegistry.register(FloatType.class);
 
     private final float min, max;
 
     private FloatType(float min, float max) {
-        super(TYPE_DOUBLE);
+        super(TYPE_FLOAT);
         this.min = min;
         this.max = max;
     }

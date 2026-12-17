@@ -5,10 +5,10 @@ import com.ishland.c2me.opts.dfc.common.ir.type.TypeRegistry;
 import com.ishland.flowsched.util.Assertions;
 
 public class DoubleType extends NumericType {
+    private static final byte TYPE_DOUBLE = TypeRegistry.register(DoubleType.class);
+
     public static final DoubleType TOP = new DoubleType(Double.POSITIVE_INFINITY, Double.NEGATIVE_INFINITY);
     public static final DoubleType ALL = new DoubleType(Double.NEGATIVE_INFINITY, Double.POSITIVE_INFINITY);
-
-    private static final byte TYPE_DOUBLE = TypeRegistry.register(DoubleType.class);
 
     private final double min, max;
 
