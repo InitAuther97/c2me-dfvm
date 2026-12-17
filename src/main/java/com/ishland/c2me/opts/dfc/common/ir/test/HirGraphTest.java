@@ -214,8 +214,9 @@ public class HirGraphTest {
         final GraphContext ctx = new GraphContext();
         final IrGraph graph = ctx.getIrGraph();
         body(ctx, "sample");
-        final KernelNode foreign = new KernelNode("foreign", IntegerType.BOT,
-                new ForeignKernelStamp(ForeignKernelStamp.Kind.C_FUNCTION, "external", List.of(VolumeType.INSTANCE), List.of(), new int[0]));
+        final KernelNode foreign = new KernelNode("foreign",
+                new ForeignKernelStamp(ForeignKernelStamp.Kind.C_FUNCTION, "external", List.of(VolumeType.INSTANCE),
+                        List.of(), new int[0], new ForeignKernelStamp.FixedResult(IntegerType.BOT)));
         final int descriptor = descriptor(graph, foreign);
         GraphVerifier.verify(ctx, PhaseStage.HIR);
         Assert.assertSame(IntegerType.BOT, graph.getType(descriptor), "Foreign type is declared");

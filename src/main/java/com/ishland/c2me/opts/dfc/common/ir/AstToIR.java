@@ -61,8 +61,6 @@ import net.minecraft.util.math.DistanceMetric;
 import net.minecraft.util.math.Interval;
 import net.minecraft.util.math.Spline;
 import net.minecraft.util.math.noise.BlendedNoiseSampler;
-import net.minecraft.util.math.noise.CompositeNoiseSampler;
-import net.minecraft.util.math.noise.LatticedNoiseSampler;
 import net.minecraft.util.math.noise.NoiseSampler;
 import net.minecraft.world.gen.densityfunction.BinaryOperationDensityFunction;
 import net.minecraft.world.gen.densityfunction.BlendDensityDensityFunction;
@@ -91,6 +89,7 @@ import net.minecraft.world.gen.densityfunction.UnaryOperationDensityFunction;
 import org.jetbrains.annotations.Nullable;
 
 import java.util.Collection;
+import java.util.HashMap;
 import java.util.IdentityHashMap;
 import java.util.List;
 import java.util.Map;
@@ -173,7 +172,8 @@ public class AstToIR {
     private final DensityFunction.CompileContext compileContext;
     private final IrGraph graph;
     private final int group;
-    private final Map<LatticedNoiseSampler, Integer> noiseKernels = new IdentityHashMap<>();
+    private final Map<NoiseSampler, NoiseKernelTemplates.SamplerData> noiseData = new IdentityHashMap<>();
+    private final Map<ForeignKernelStamp, Integer> noiseKernels = new HashMap<>();
     private int endIslandsKernel = -1;
     private int nextKernelId;
 
@@ -399,23 +399,26 @@ public class AstToIR {
 
     private int mapNoise(NoiseDensityFunction function, Map<DensityFunction, Integer> mapped, Coordinates coordinates) {
         final NoiseSampler noise = compileContext.getNoiseSampler(function.noise());
+        final Interval range = function.noise().value().getRange();
         final int volume = packVolume(coordinates.launch());
         final Point position = widenCoordinates(coordinates.position());
         final DensityFunction zero = DensityFunctionTypes.zero();
         final boolean shiftY = !function.shiftY().equals(zero);
         if (!shiftY && function.shiftX().equals(zero) && function.shiftZ().equals(zero)) {
-            return mapUnshiftedNoise(noise, volume, position, function.xzScale(), function.yScale(), 1.0f);
+            return mapUnshiftedNoise(noise, range, volume, position, function.xzScale(), function.yScale(), 1.0f);
         }
 
         final Point scaled = scaleNoisePosition(position, function.xzScale(), function.yScale());
         final int x = addNoiseShift(scaled.x(), mapFunction(function.shiftX(), mapped, coordinates));
         final int z = addNoiseShift(scaled.z(), mapFunction(function.shiftZ(), mapped, coordinates));
         final int y = shiftY ? addNoiseShift(scaled.y(), mapFunction(function.shiftY(), mapped, coordinates)) : scaled.y();
-        return mapShiftedNoise(noise, volume, new Point(x, y, z));
+        return mapNoiseSampler(noise, range, volume, new Point(x, y, z),
+                NoiseKernelTemplates.Mode.SHIFTED, 1.0, 1.0, 1.0f);
     }
 
     private int mapOffsetNoise(OffsetDensityFunction function, Coordinates coordinates) {
         final NoiseSampler noise = compileContext.getNoiseSampler(function.offsetNoise());
+        final Interval range = function.offsetNoise().value().getRange();
         final Launch launch = coordinates.launch();
         final Point position = coordinates.position();
         if (function instanceof OffsetDensityFunction.ShiftB) {
@@ -423,7 +426,7 @@ public class AstToIR {
             final int zero = addNode(new IntConstantNode(0));
             final Launch transposed = new Launch(launch.z(), launch.x(), new Axis(zero, one, one));
             // ShiftB passes its output scale into the fill, before octave accumulation.
-            return mapUnshiftedNoise(noise, packVolume(transposed), widenCoordinates(new Point(position.z(), position.x(), zero)),
+            return mapUnshiftedNoise(noise, range, packVolume(transposed), widenCoordinates(new Point(position.z(), position.x(), zero)),
                     0.25, 0.25, 4.0f);
         }
         final double yScale = switch (function) {
@@ -431,7 +434,7 @@ public class AstToIR {
             case OffsetDensityFunction.ShiftA ignored -> 0.0;
             default -> throw new UnsupportedOperationException("Unsupported offset density function: " + function.getClass().getName());
         };
-        final int result = mapUnshiftedNoise(noise, packVolume(launch), widenCoordinates(position), 0.25, yScale, 1.0f);
+        final int result = mapUnshiftedNoise(noise, range, packVolume(launch), widenCoordinates(position), 0.25, yScale, 1.0f);
         return addNode(MulFPNode.MUL_F, result, addNode(new FloatConstantNode(4.0f)));
     }
 
@@ -439,7 +442,7 @@ public class AstToIR {
         if (endIslandsKernel == -1) {
             // Let Vanilla initialize the simplex sampler with the world's seed and RNG skip.
             final var sampler = (EndOuterIslandsDensityFunction.Sampler) function.compile(compileContext);
-            endIslandsKernel = createNoiseKernel(NoiseKernelTemplates.bindEndIslands(sampler.islandNoise()), function.getRange());
+            endIslandsKernel = noiseKernel(NoiseKernelTemplates.bindEndIslands(sampler.islandNoise(), function.getRange()), 1);
         }
         // Vanilla fills each Y column with a single density computed at block X/Z.
         final Launch parent = coordinates.launch();
@@ -467,51 +470,38 @@ public class AstToIR {
         final double yScale = 684.412 * function.yScale();
         final int volume = packVolume(coordinates.launch());
         final Point position = widenCoordinates(coordinates.position());
-        final int main = mapUnshiftedNoise(noise.mainNoise(), volume, position,
+        final int main = mapUnshiftedNoise(noise.mainNoise(), noise.mainNoise().getRange(), volume, position,
                 xzScale / function.xzFactor(), yScale / function.yFactor(), 1.0f);
         final int alpha = clampFloat(addNode(AddFPNode.ADD_F, main, addNode(new FloatConstantNode(0.5f))), 0.0f, 1.0f);
-        final int min = mapUnshiftedNoise(noise.minLimitNoise(), volume, position, xzScale, yScale, 1.0f);
-        final int max = mapUnshiftedNoise(noise.maxLimitNoise(), volume, position, xzScale, yScale, 1.0f);
+        final int min = mapUnshiftedNoise(noise.minLimitNoise(), noise.minLimitNoise().getRange(), volume, position, xzScale, yScale, 1.0f);
+        final int max = mapUnshiftedNoise(noise.maxLimitNoise(), noise.maxLimitNoise().getRange(), volume, position, xzScale, yScale, 1.0f);
         return addNode(LerpNode.LERP_EXACT, alpha, min, max);
     }
 
-    private int mapUnshiftedNoise(NoiseSampler noise, int volume, Point position, double xzScale, double yScale, float outputScale) {
-        return accumulateNoise(noise, volume, position, xzScale, yScale, outputScale, addNode(new FloatConstantNode(0.0f)));
+    private int mapUnshiftedNoise(NoiseSampler noise, Interval range, int volume, Point position,
+                                  double xzScale, double yScale, float outputScale) {
+        return mapNoiseSampler(noise, range, volume, position, NoiseKernelTemplates.Mode.FILL, xzScale, yScale, outputScale);
     }
 
-    /// CompositeNoiseSampler.fill forwards the same output buffer through nested
-    /// composites. Round scales before applying them and accumulate leaves in order.
-    private int accumulateNoise(NoiseSampler noise, int volume, Point position,
-                                double xzScale, double yScale, float outputScale, int sum) {
-        if (noise instanceof CompositeNoiseSampler composite) {
-            for (final var layer : composite.components) {
-                sum = accumulateNoise(layer.noise(), volume, position,
-                        xzScale * layer.frequency(), yScale * layer.frequency(), outputScale * layer.amplitude(), sum);
+    /// Registered noise uses the fractal parameters' normalized range. The seeded
+    /// sampler supplies the ordered data, including any nested composite boundaries.
+    private int mapNoiseSampler(NoiseSampler noise, Interval range, int volume, Point position,
+                                NoiseKernelTemplates.Mode mode, double xzScale, double yScale, float outputScale) {
+        final var data = noiseData.computeIfAbsent(noise, NoiseKernelTemplates::pack);
+        return switch (data) {
+            case NoiseKernelTemplates.Composite composite -> {
+                final var stamp = NoiseKernelTemplates.bindComposite(composite, range, mode, xzScale, yScale);
+                final int callee = noiseKernel(stamp, NoiseKernelTemplates.COMPOSITE_UNIFORM_COUNT);
+                yield invoke(callee, volume, addNode(new FloatConstantNode(outputScale)), position.x(), position.y(), position.z());
             }
-            return sum;
-        }
-        final int value = invokeNoise(noise, volume, scaleNoisePosition(position, xzScale, yScale));
-        return addNoiseLayer(sum, outputScale, value);
-    }
-
-    /// Shifted fills apply frequency after the shift. A nested composite returns
-    /// its own rounded sum before the enclosing layer applies its amplitude.
-    private int mapShiftedNoise(NoiseSampler noise, int volume, Point position) {
-        if (noise instanceof CompositeNoiseSampler composite) {
-            int sum = addNode(new FloatConstantNode(0.0f));
-            for (final var layer : composite.components) {
-                final Point input = scaleNoisePosition(position, layer.frequency(), layer.frequency());
-                final int value = mapShiftedNoise(layer.noise(), volume, input);
-                sum = addNoiseLayer(sum, layer.amplitude(), value);
+            case NoiseKernelTemplates.Lattice lattice -> {
+                final int callee = noiseKernel(NoiseKernelTemplates.bind(lattice, range), 1);
+                final Point input = mode == NoiseKernelTemplates.Mode.FILL
+                        ? scaleNoisePosition(position, xzScale, yScale) : position;
+                final int value = invoke(callee, volume, input);
+                yield outputScale == 1.0f ? value : addNode(MulFPNode.MUL_F, addNode(new FloatConstantNode(outputScale)), value);
             }
-            return sum;
-        }
-        return invokeNoise(noise, volume, position);
-    }
-
-    private int addNoiseLayer(int sum, float amplitude, int value) {
-        final int scaled = addNode(MulFPNode.MUL_F, addNode(new FloatConstantNode(amplitude)), value);
-        return addNode(AddFPNode.ADD_F, sum, scaled);
+        };
     }
 
     private Point scaleNoisePosition(Point position, double xzScale, double yScale) {
@@ -531,20 +521,12 @@ public class AstToIR {
                 addNode(FPConvertNode.I2D, position.y()), addNode(FPConvertNode.I2D, position.z()));
     }
 
-    private int invokeNoise(NoiseSampler noise, int volume, Point position) {
-        if (!(noise instanceof LatticedNoiseSampler lattice)) {
-            throw new UnsupportedOperationException("Unsupported noise sampler: " + noise.getClass().getName());
-        }
-        final int callee = noiseKernels.computeIfAbsent(lattice, sampler ->
-                createNoiseKernel(NoiseKernelTemplates.bind(sampler), sampler.getRange()));
-        return invoke(callee, volume, position);
-    }
-
-    private int createNoiseKernel(ForeignKernelStamp stamp, Interval range) {
-        final FloatType type = range.isNaI() ? FloatType.ALL : FloatType.range(range.getMin(), range.getMax());
-        final int callee = graph.addNode(new KernelNode(stamp.target(), type, stamp));
-        graph.getMemory().appendEdge(group, callee);
-        return callee;
+    private int noiseKernel(ForeignKernelStamp stamp, int uniformArgumentCount) {
+        return noiseKernels.computeIfAbsent(stamp, key -> {
+            final int callee = graph.addNode(new KernelNode(key.target(), key, uniformArgumentCount));
+            graph.getMemory().appendEdge(group, callee);
+            return callee;
+        });
     }
 
     private int mapIntervalSelect(IntervalSelectDensityFunction function, Map<DensityFunction, Integer> mapped, Coordinates coordinates) {

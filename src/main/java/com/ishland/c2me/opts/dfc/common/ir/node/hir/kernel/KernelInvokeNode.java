@@ -29,6 +29,11 @@ public enum KernelInvokeNode implements HIRNode {
     @Override
     public IrType compute(IrGraph graph, int id, GraphContext ctx) {
         final int callee = IrNode.memory(graph, id, 0);
+        final var descriptor = (KernelNode) graph.getNode(callee);
+        if (descriptor.foreign() != null) {
+            final var arguments = graph.getValue().getOperands(id);
+            return descriptor.foreign().computeType(slot -> TypeUtil.getValueType(graph, arguments.getInt(slot)));
+        }
         return TypeUtil.getValueType(graph, callee);
     }
 

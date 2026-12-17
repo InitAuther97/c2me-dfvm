@@ -37,10 +37,8 @@ import java.util.List;
 /// within its group. Generated callees and anonymous entries leave it null.
 ///
 /// A foreign kernel (non-null {@code foreign}) has no implementation in the
-/// graph: it owns no {@link KernelRootNode}, and its declared
-/// return type is final. The metadata describes its runtime parameters, its
-/// compile-time constants and how the two are arranged into the foreign
-/// target's parameter order.
+/// graph. Its stamp computes the descriptor's range from the signature and
+/// each invocation's range from the supplied arguments.
 public record KernelNode(
         String name,
         IrType returnType,
@@ -58,11 +56,18 @@ public record KernelNode(
         if (parameterTypes.getFirst() != VolumeType.INSTANCE || parameterTypes.lastIndexOf(VolumeType.INSTANCE) != 0) {
             throw new IllegalArgumentException("A kernel signature must have exactly one volume parameter at slot 0");
         }
-        if (foreign != null && !parameterTypes.equals(foreign.runtimeParameters())) {
-            throw new IllegalArgumentException("Foreign kernel signature must match its stamp");
-        }
-        if (foreign != null && exportId != null) {
-            throw new IllegalArgumentException("Only body kernels can be exported");
+        if (foreign != null) {
+            if (!parameterTypes.equals(foreign.runtimeParameters())) {
+                throw new IllegalArgumentException("Foreign kernel signature must match its stamp");
+            }
+            if (exportId != null) {
+                throw new IllegalArgumentException("Only body kernels can be exported");
+            }
+            final IrType bound = foreign.returnType();
+            if (returnType != FormalType.TOP && !returnType.equals(bound)) {
+                throw new IllegalArgumentException("Foreign kernel return type must match its stamp");
+            }
+            returnType = bound;
         }
     }
 
@@ -75,12 +80,12 @@ public record KernelNode(
         this(name, FormalType.TOP, null, parameterTypes, uniformArgumentCount);
     }
 
-    public KernelNode(String name, IrType returnType, ForeignKernelStamp foreign, int uniformArgumentCount) {
-        this(name, returnType, foreign, foreign.runtimeParameters(), uniformArgumentCount);
+    public KernelNode(String name, ForeignKernelStamp foreign, int uniformArgumentCount) {
+        this(name, FormalType.TOP, foreign, foreign.runtimeParameters(), uniformArgumentCount);
     }
 
-    public KernelNode(String name, IrType returnType, ForeignKernelStamp foreign) {
-        this(name, returnType, foreign, 1);
+    public KernelNode(String name, ForeignKernelStamp foreign) {
+        this(name, foreign, 1);
     }
 
     public KernelNode(String name, IrType returnType) {
@@ -115,7 +120,7 @@ public record KernelNode(
     @Override
     public IrType compute(IrGraph graph, int id, GraphContext ctx) {
         if (foreign != null) {
-            // No body to solve from: the declared return type is final
+            // The shared descriptor keeps the bound over the whole signature.
             return null;
         }
         final int root = findRoot(graph, id);

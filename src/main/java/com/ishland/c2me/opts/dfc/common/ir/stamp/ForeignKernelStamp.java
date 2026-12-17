@@ -8,6 +8,7 @@ import com.ishland.flowsched.util.Assertions;
 import java.util.Arrays;
 import java.util.List;
 import java.util.Objects;
+import java.util.function.IntFunction;
 
 /// Metadata of a kernel implemented outside this graph: a foreign kernel has
 /// only a {@link KernelNode}, no {@link KernelRootNode} or value DAG.
@@ -20,17 +21,36 @@ import java.util.Objects;
 /// The foreign target receives the sources `[runtimeArguments...,
 /// constants...]` arranged by `argumentPermutation`: `argumentPermutation[j]`
 /// is the source feeding the foreign function's parameter `j`.
+/// The type rule sees the original HIR slots, including the volume at slot 0.
 public record ForeignKernelStamp(
         Kind kind,
         String target,
         List<IrType> runtimeParameters,
         List<Object> constants,
-        int[] argumentPermutation
+        int[] argumentPermutation,
+        TypeRule typeRule
 ) {
 
+    /// Use a shared rule or an immutable value object so equivalent stamps deduplicate.
+    @FunctionalInterface
+    public interface TypeRule {
+        IrType compute(List<Object> constants, IntFunction<IrType> arguments);
+    }
+
+    public record FixedResult(IrType type) implements TypeRule {
+        public FixedResult {
+            Objects.requireNonNull(type, "type");
+        }
+
+        @Override
+        public IrType compute(List<Object> constants, IntFunction<IrType> arguments) {
+            return type;
+        }
+    }
+
     public ForeignKernelStamp {
+        Objects.requireNonNull(typeRule, "typeRule");
         runtimeParameters = List.copyOf(runtimeParameters);
-        // A Java target may receive null as a constant argument.
         constants = List.copyOf(constants);
         argumentPermutation = argumentPermutation.clone();
         final int sources = runtimeParameters.size() + constants.size();
@@ -41,9 +61,23 @@ public record ForeignKernelStamp(
     }
 
     /// A foreign kernel whose argument permutation is the identity.
-    public ForeignKernelStamp(Kind kind, String target, List<IrType> runtimeParameters, List<Object> constants) {
+    public ForeignKernelStamp(Kind kind, String target, List<IrType> runtimeParameters, List<Object> constants, TypeRule typeRule) {
         this(kind, target, runtimeParameters, constants,
-                identity(runtimeParameters.size() + constants.size()));
+                identity(runtimeParameters.size() + constants.size()), typeRule);
+    }
+
+    /// The descriptor uses the whole parameter domain. Calls may supply tighter ranges.
+    public IrType returnType() {
+        return computeType(runtimeParameters::get);
+    }
+
+    public IrType computeType(IntFunction<IrType> arguments) {
+        return Objects.requireNonNull(typeRule.compute(constants, arguments), "foreign result type");
+    }
+
+    @Override
+    public int[] argumentPermutation() {
+        return argumentPermutation.clone();
     }
 
     record Template(
@@ -56,8 +90,11 @@ public record ForeignKernelStamp(
             this(kind, runtimeParameters, constants, identity(runtimeParameters.size() + constants));
         }
 
-        public ForeignKernelStamp build(String target, List<Object> constants) {
-            return new ForeignKernelStamp(kind, target, runtimeParameters, constants, argumentPermutation);
+        public ForeignKernelStamp build(String target, List<Object> constants, TypeRule typeRule) {
+            if (constants.size() != this.constants) {
+                throw new IllegalArgumentException(target + " requires " + this.constants + " bound constants");
+            }
+            return new ForeignKernelStamp(kind, target, runtimeParameters, constants, argumentPermutation, typeRule);
         }
     }
 
@@ -67,7 +104,8 @@ public record ForeignKernelStamp(
                 target,
                 runtimeParameters,
                 constants,
-                argumentPermutation
+                argumentPermutation,
+                typeRule
         );
     }
 
@@ -90,22 +128,18 @@ public record ForeignKernelStamp(
     // identity; compare it structurally so equivalent metadata deduplicates.
     @Override
     public boolean equals(Object o) {
-        return o instanceof ForeignKernelStamp(
-                Kind kind1,
-                String target1,
-                List<IrType> parameters,
-                List<Object> constants1,
-                int[] permutation)
-                && Objects.equals(kind, kind1)
-                && Objects.equals(target, target1)
-                && Objects.equals(runtimeParameters, parameters)
-                && Objects.equals(constants, constants1)
-                && Arrays.equals(argumentPermutation, permutation);
+        return o instanceof ForeignKernelStamp other
+                && kind == other.kind
+                && Objects.equals(target, other.target)
+                && runtimeParameters.equals(other.runtimeParameters)
+                && constants.equals(other.constants)
+                && typeRule.equals(other.typeRule)
+                && Arrays.equals(argumentPermutation, other.argumentPermutation);
     }
 
     @Override
     public int hashCode() {
-        return Objects.hash(kind, target, runtimeParameters, constants) * 31
+        return Objects.hash(kind, target, runtimeParameters, constants, typeRule) * 31
                 + Arrays.hashCode(argumentPermutation);
     }
 }
