@@ -568,11 +568,11 @@ public class AstToIR {
             case SQUARE -> squareFloat(input);
             case CUBE -> cubeFloat(input);
             case SQRT -> addNode(SqrtFPNode.SQRT_F, input);
-            case HALF_NEGATIVE -> addNode(new ScaleNegativeFPNode(0.5F), FloatType.TOP, input);
-            case QUARTER_NEGATIVE -> addNode(new ScaleNegativeFPNode(0.25F), FloatType.TOP, input);
+            case HALF_NEGATIVE -> addNode(new ScaleNegativeFPNode(0.5F), input);
+            case QUARTER_NEGATIVE -> addNode(new ScaleNegativeFPNode(0.25F), input);
             case RECIPROCAL -> reciprocalFloat(input);
             case NEGATE -> addNode(NegateFPNode.NEGATE_F, input);
-            case SQUEEZE -> addNode(SqueezeFPNode.SQUEEZE, FloatType.TOP, clampFloat(input, -1.0F, 1.0F));
+            case SQUEEZE -> addNode(SqueezeFPNode.SQUEEZE, clampFloat(input, -1.0F, 1.0F));
             case LOG -> addNode(LogFPNode.LOG_F, input);
             case SIGN -> addNode(SigNumFPNode.SIGNUM_F, input);
         };
@@ -596,7 +596,7 @@ public class AstToIR {
         final int scaled = addNode(MulFPNode.MUL_F, addNode(operation, quotient), multiple);
         final int zero = addNode(new FloatConstantNode(0.0F));
         final int isZero = addNode(TestFPNode.MIN_INCLUSIVE_MAX_INCLUSIVE, multiple, zero, zero);
-        return addNode(SelectNode.SELECT, FloatType.TOP, isZero, input, scaled);
+        return addNode(SelectNode.SELECT, isZero, input, scaled);
     }
 
     private int mapPower(PowerDensityFunction function, Map<DensityFunction, Integer> mapped, Coordinates coordinates) {
@@ -626,11 +626,11 @@ public class AstToIR {
     }
 
     private int squareFloat(int input) {
-        return addNode(PowNFPNode.SQUARE, FloatType.TOP, input);
+        return addNode(PowNFPNode.SQUARE, input);
     }
 
     private int cubeFloat(int input) {
-        return addNode(PowNFPNode.CUBE, FloatType.TOP, input);
+        return addNode(PowNFPNode.CUBE, input);
     }
 
     private int reciprocalFloat(int input) {
@@ -819,17 +819,13 @@ public class AstToIR {
     }
 
     private int invoke(int callee, int... arguments) {
-        final int invoke = addNode(KernelInvokeNode.INVOKE, FloatType.TOP, arguments);
+        final int invoke = addNode(KernelInvokeNode.INVOKE, arguments);
         graph.getMemory().appendEdge(callee, invoke);
         return invoke;
     }
 
     private int addNode(IrNode node, int... valueOperands) {
-        return addNode(node, node.initialType(), valueOperands);
-    }
-
-    private int addNode(IrNode node, IrType initialType, int... valueOperands) {
-        final int id = graph.addNode(node, initialType);
+        final int id = graph.addNode(node);
         for (final int operand : valueOperands) {
             graph.getValue().appendEdge(operand, id);
         }

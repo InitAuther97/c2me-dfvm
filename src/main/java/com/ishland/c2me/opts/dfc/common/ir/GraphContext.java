@@ -1,5 +1,6 @@
 package com.ishland.c2me.opts.dfc.common.ir;
 
+import com.ishland.c2me.opts.dfc.common.ir.analysis.AnalysisManager;
 import com.ishland.c2me.opts.dfc.common.ir.graph.GraphVerifier;
 import com.ishland.c2me.opts.dfc.common.ir.graph.IrGraph;
 import com.ishland.c2me.opts.dfc.common.ir.node.mir.cfg.ConstantPoolNode;
@@ -23,18 +24,20 @@ import java.util.BitSet;
 /// keeping constants reachable from the program start. These structural
 /// invariants are checked by {@link GraphVerifier}.
 public class GraphContext {
-    private final IrGraph node = new IrGraph();
+    private final IrGraph graph = new IrGraph();
+    private final AnalysisManager analyses;
     private final int start, end, constantPool;
     private final ReferenceList<DataType> aliasMapping = new ReferenceArrayList<>();
     private final BitSet enabledFeatures = new BitSet();
 
     public GraphContext() {
-        this.start = this.node.addNode(ProgramNode.START);
-        this.end = this.node.addNode(ProgramNode.END);
-        this.constantPool = this.node.addNode(ConstantPoolNode.POOL);
-        this.node.getControl().appendEdge(this.start, this.constantPool);
-        this.node.getControl().appendEdge(this.constantPool, this.end);
-        this.node.setConstantPool(this.constantPool);
+        this.start = this.graph.addNode(ProgramNode.START);
+        this.end = this.graph.addNode(ProgramNode.END);
+        this.constantPool = this.graph.addNode(ConstantPoolNode.POOL);
+        this.graph.getControl().appendEdge(this.start, this.constantPool);
+        this.graph.getControl().appendEdge(this.constantPool, this.end);
+        this.graph.setConstantPool(this.constantPool);
+        this.analyses = new AnalysisManager(this);
     }
 
     public int getProgramStart() {
@@ -62,7 +65,11 @@ public class GraphContext {
     }
 
     public IrGraph getIrGraph() {
-        return node;
+        return graph;
+    }
+
+    public AnalysisManager analyses() {
+        return analyses;
     }
 
     public void toggleFeature(CompileFeature feature) {

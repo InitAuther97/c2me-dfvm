@@ -1,6 +1,7 @@
 package com.ishland.c2me.opts.dfc.common.ir.node.hir;
 
 import com.ishland.c2me.opts.dfc.common.ir.GraphContext;
+import com.ishland.c2me.opts.dfc.common.ir.analysis.TypeProvider;
 import com.ishland.c2me.opts.dfc.common.ir.export.GraphBuilder;
 import com.ishland.c2me.opts.dfc.common.ir.graph.IrGraph;
 import com.ishland.c2me.opts.dfc.common.ir.node.IrNode;
@@ -23,7 +24,7 @@ public interface MarkerHIRNode extends HIRNode {
     }
 
     @Override
-    default IrType compute(IrGraph graph, int id, GraphContext ctx) {
+    default IrType compute(IrGraph graph, int id, TypeProvider types, GraphContext ctx) {
         return null;
     }
 

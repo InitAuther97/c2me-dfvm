@@ -162,6 +162,6 @@ public class LerpTypeComputationTest {
         graph.getValue().appendEdge(lerp, root);
         graph.getControl().appendEdge(ctx.getProgramStart(), root);
         graph.getControl().appendEdge(root, ctx.getProgramEnd());
-        return (FloatType) node.compute(graph, lerp, ctx);
+        return (FloatType) node.compute(graph, lerp, ctx.analyses().knownTypes(), ctx);
     }
 }

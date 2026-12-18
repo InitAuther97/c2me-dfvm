@@ -1,6 +1,7 @@
 package com.ishland.c2me.opts.dfc.common.ir.node.mir.cfg;
 
 import com.ishland.c2me.opts.dfc.common.ir.GraphContext;
+import com.ishland.c2me.opts.dfc.common.ir.analysis.TypeProvider;
 import com.ishland.c2me.opts.dfc.common.ir.export.GraphBuilder;
 import com.ishland.c2me.opts.dfc.common.ir.graph.IrGraph;
 import com.ishland.c2me.opts.dfc.common.ir.node.IrNode;
@@ -10,7 +11,6 @@ import com.ishland.c2me.opts.dfc.common.ir.type.mir.BranchType;
 import com.ishland.c2me.opts.dfc.common.ir.type.mir.ControlLike;
 import com.ishland.c2me.opts.dfc.common.ir.type.IrType;
 import com.ishland.c2me.opts.dfc.common.ir.type.util.TypeUtil;
-import com.ishland.flowsched.util.Assertions;
 
 /// Ends a block with a conditional branch on its single data operand. Has
 /// exactly two control successors, a {@link BranchBeginNode#TRUE} and a
@@ -26,19 +26,19 @@ public enum IfBranchNode implements EndBlockNode {
     }
 
     @Override
-    public IrType compute(IrGraph graph, int id, GraphContext ctx) {
+    public IrType compute(IrGraph graph, int id, TypeProvider types, GraphContext ctx) {
         final int upstream = IrNode.control(graph, id);
         final int cond = IrNode.data(graph, id, 0);
-        final var upstreamType = ControlLike.getControl(graph.getType(upstream));
-        final var condType = (BooleanType) TypeUtil.getValueType(graph, cond);
-        Assertions.assertTrue(condType.getData() != 0, "Boolean type is not yet determined");
+        final var upstreamType = ControlLike.getControl(types.getType(upstream));
+        final var condType = (BooleanType) TypeUtil.getValueType(types, cond);
+        if (!condType.isDetermined()) return initialType();
         // If we're dead, we're just dead
         return upstreamType.isAlive() ? BranchType.forIf(condType) : BranchType.TOP;
     }
 
     @Override
     public boolean optimize(IrGraph graph, int id, Canonicalizer canonicalizer, GraphContext ctx) {
-        final var type = (BranchType) graph.getType(id);
+        final var type = (BranchType) canonicalizer.types().getType(id);
         final int branch = type.getBranch();
         if (branch == 0 || branch == 3) {
             // We are still alive, or we're dead

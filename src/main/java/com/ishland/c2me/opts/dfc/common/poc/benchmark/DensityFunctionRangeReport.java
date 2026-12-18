@@ -4,7 +4,6 @@ import com.ishland.c2me.opts.dfc.common.ir.AstToIR;
 import com.ishland.c2me.opts.dfc.common.ir.node.IrNode;
 import com.ishland.c2me.opts.dfc.common.ir.node.hir.kernel.KernelRootNode;
 import com.ishland.c2me.opts.dfc.common.ir.phase.hir.HIRCanonicalizationPhase;
-import com.ishland.c2me.opts.dfc.common.ir.phase.scalar.Canonicalizer;
 import com.ishland.c2me.opts.dfc.common.ir.type.IrType;
 import com.ishland.c2me.opts.dfc.common.ir.type.mir.FloatType;
 import com.ishland.c2me.opts.dfc.common.ir.type.util.TypeUtil;
@@ -65,16 +64,11 @@ final class DensityFunctionRangeReport {
         final var context = AstToIR.lower(function, compileContext);
         final var graph = context.getIrGraph();
 
-        final var canonicalizer = new Canonicalizer(context);
-        for (int id = 0; id < graph.nodes().size(); id++) {
-            canonicalizer.addToWorkQueue(id);
-        }
-        canonicalizer.run();
         new HIRCanonicalizationPhase(context).run();
 
         for (int root : graph.getControl().getUsages(context.getProgramStart())) {
             if (graph.getNode(root) instanceof KernelRootNode) {
-                return TypeUtil.getValueType(graph, IrNode.memory(graph, root, 0));
+                return TypeUtil.getValueType(context.analyses().types(), IrNode.memory(graph, root, 0));
             }
         }
         throw new IllegalStateException("Missing root kernel for density function");

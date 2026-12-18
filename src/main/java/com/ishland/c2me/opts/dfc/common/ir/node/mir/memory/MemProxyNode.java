@@ -1,6 +1,7 @@
 package com.ishland.c2me.opts.dfc.common.ir.node.mir.memory;
 
 import com.ishland.c2me.opts.dfc.common.ir.GraphContext;
+import com.ishland.c2me.opts.dfc.common.ir.analysis.TypeProvider;
 import com.ishland.c2me.opts.dfc.common.ir.export.GraphBuilder;
 import com.ishland.c2me.opts.dfc.common.ir.graph.IrGraph;
 import com.ishland.c2me.opts.dfc.common.ir.node.mir.ProxyNode;
@@ -19,11 +20,11 @@ public enum MemProxyNode implements ProxyNode, MemOpNode {
     }
 
     @Override
-    public IrType compute(IrGraph graph, int id, GraphContext ctx) {
+    public IrType compute(IrGraph graph, int id, TypeProvider types, GraphContext ctx) {
         final var operands = graph.getMemory().getOperands(id);
         Assertions.assertTrue(operands.size() == 1);
         final int input = operands.getInt(0);
-        return TypeUtil.getMemoryType(graph, input);
+        return TypeUtil.getMemoryType(types, input);
     }
 
     @Override

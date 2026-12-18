@@ -1,6 +1,7 @@
 package com.ishland.c2me.opts.dfc.common.ir.node.mir.memory;
 
 import com.ishland.c2me.opts.dfc.common.ir.GraphContext;
+import com.ishland.c2me.opts.dfc.common.ir.analysis.TypeProvider;
 import com.ishland.c2me.opts.dfc.common.ir.export.GraphBuilder;
 import com.ishland.c2me.opts.dfc.common.ir.graph.IrGraph;
 import com.ishland.c2me.opts.dfc.common.ir.node.IrNode;
@@ -19,8 +20,8 @@ public enum StoreNode implements MemOpNode {
     }
 
     @Override
-    public IrType compute(IrGraph graph, int id, GraphContext ctx) {
-        return TypeUtil.getMemoryType(graph, IrNode.memory(graph, id, 0));
+    public IrType compute(IrGraph graph, int id, TypeProvider types, GraphContext ctx) {
+        return TypeUtil.getMemoryType(types, IrNode.memory(graph, id, 0));
     }
 
     @Override

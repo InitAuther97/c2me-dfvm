@@ -1,6 +1,7 @@
 package com.ishland.c2me.opts.dfc.common.ir.node.hir.value;
 
 import com.ishland.c2me.opts.dfc.common.ir.GraphContext;
+import com.ishland.c2me.opts.dfc.common.ir.analysis.TypeProvider;
 import com.ishland.c2me.opts.dfc.common.ir.export.GraphBuilder;
 import com.ishland.c2me.opts.dfc.common.ir.graph.IrGraph;
 import com.ishland.c2me.opts.dfc.common.ir.node.IrNode;
@@ -39,11 +40,11 @@ public enum PowerFPNode implements HIRNode, FPBinaryOp {
     }
 
     @Override
-    public IrType compute(IrGraph graph, int id, GraphContext ctx) {
+    public IrType compute(IrGraph graph, int id, TypeProvider types, GraphContext ctx) {
         final var operands = graph.getValue().getOperands(id);
         Assertions.assertTrue(operands.size() == 2, "PowerFPNode must have exactly two value operands");
-        final IrType base = TypeUtil.getValueType(graph, operands.getInt(0));
-        final IrType exponent = TypeUtil.getValueType(graph, operands.getInt(1));
+        final IrType base = TypeUtil.getValueType(types, operands.getInt(0));
+        final IrType exponent = TypeUtil.getValueType(types, operands.getInt(1));
         if (this == POWER_F && base instanceof FloatType b && exponent instanceof FloatType e) {
             return FloatUtil.pow(b, e);
         }
@@ -105,7 +106,7 @@ public enum PowerFPNode implements HIRNode, FPBinaryOp {
     }
 
     private int addOperation(IrGraph graph, IrNode operation, int... operands) {
-        final int node = graph.addNode(operation, initialType());
+        final int node = graph.addNode(operation);
         for (int operand : operands) {
             graph.getValue().appendEdge(operand, node);
         }

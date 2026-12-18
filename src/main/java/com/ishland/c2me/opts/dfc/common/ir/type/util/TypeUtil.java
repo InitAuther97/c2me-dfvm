@@ -1,6 +1,7 @@
 package com.ishland.c2me.opts.dfc.common.ir.type.util;
 
-import com.ishland.c2me.opts.dfc.common.ir.graph.IrGraph;
+import com.ishland.c2me.opts.dfc.common.ir.analysis.TypeProvider;
+import com.ishland.c2me.opts.dfc.common.ir.type.FormalType;
 import com.ishland.c2me.opts.dfc.common.ir.type.IrType;
 import com.ishland.c2me.opts.dfc.common.ir.type.MemoryValueType;
 import com.ishland.c2me.opts.dfc.common.ir.type.mir.DoubleType;
@@ -13,8 +14,8 @@ public final class TypeUtil {
     }
 
     /// Read a stored type and extract its value component, if compound.
-    public static IrType getValueType(IrGraph graph, int id) {
-        return getValueType(graph.getType(id));
+    public static IrType getValueType(TypeProvider types, int id) {
+        return getValueType(types.getType(id));
     }
 
     /// Extract the value component of a type, if compound.
@@ -32,9 +33,11 @@ public final class TypeUtil {
         };
     }
 
-    /// Read a stored type and extract its memory component, preserving marker types.
-    public static MemoryType getMemoryType(IrGraph graph, int id) {
-        final var type = graph.getType(id);
+    /// Project the memory result, including the memory lattice bounds for unresolved inputs.
+    public static MemoryType getMemoryType(TypeProvider types, int id) {
+        final var type = types.getType(id);
+        if (type == FormalType.TOP) return MemoryType.TOP;
+        if (type == FormalType.BOT) return MemoryType.BOT;
         return type instanceof MemoryValueType mv ? mv.getMemoryType() : (MemoryType) type;
     }
 }

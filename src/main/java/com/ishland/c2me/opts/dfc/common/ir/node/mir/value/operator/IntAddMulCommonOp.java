@@ -1,5 +1,6 @@
 package com.ishland.c2me.opts.dfc.common.ir.node.mir.value.operator;
 
+import com.ishland.c2me.opts.dfc.common.ir.analysis.TypeProvider;
 import com.ishland.c2me.opts.dfc.common.ir.graph.IrGraph;
 import com.ishland.c2me.opts.dfc.common.ir.node.mir.value.ValueOpNode;
 import com.ishland.c2me.opts.dfc.common.ir.node.mir.value.constant.IntConstantNode;
@@ -19,7 +20,7 @@ public interface IntAddMulCommonOp extends IntBinaryOp {
             final int constant = left.isConstant() ? left.min() : right.min();
             if (constant == getUnitForOp()) return value;
             if (this == MulINode.MUL_I && constant == 0) return graph.addNode(new IntConstantNode(0));
-            final int folded = foldPartialConstant(graph, value, constant);
+            final int folded = foldPartialConstant(graph, canonicalizer.types(), value, constant);
             if (folded != -1) return folded;
             // Keep a lone constant on the right.
             return left.isConstant() ? binary(graph, this, rhs, lhs) : -1;
@@ -42,13 +43,13 @@ public interface IntAddMulCommonOp extends IntBinaryOp {
         return binary(graph, this, inner, inputs.getInt(1));
     }
 
-    private int foldPartialConstant(IrGraph graph, int nested, int constant) {
+    private int foldPartialConstant(IrGraph graph, TypeProvider types, int nested, int constant) {
         if (!isSame(graph.getNode(nested))) return -1;
         // (x op c1) op c2 -> x op (c1 op c2). The inner operation may
         // still have its constant on the left when only the parent is queued.
         final var inputs = graph.getValue().getOperands(nested);
         for (int i = 0; i < 2; i++) {
-            final var type = (IntegerType) TypeUtil.getValueType(graph, inputs.getInt(i));
+            final var type = (IntegerType) TypeUtil.getValueType(types, inputs.getInt(i));
             if (!type.isConstant()) continue;
             final int value = inputs.getInt(1 - i);
             final int combined = fold(type.min(), constant);

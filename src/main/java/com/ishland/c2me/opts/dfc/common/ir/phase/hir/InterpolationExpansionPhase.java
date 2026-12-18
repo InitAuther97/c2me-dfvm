@@ -31,8 +31,7 @@ public final class InterpolationExpansionPhase extends HIRCanonicalizationPhase 
     public void run() {
         final int size = graph.nodes().size();
         for (int id = 0; id < size; id++) {
-            final var state = graph.get(id);
-            if (state != null && state.node() instanceof InterpolatedNode interpolated) {
+            if (graph.getNode(id) instanceof InterpolatedNode interpolated) {
                 expand(id, interpolated);
             }
         }

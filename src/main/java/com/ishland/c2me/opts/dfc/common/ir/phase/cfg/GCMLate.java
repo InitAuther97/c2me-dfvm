@@ -1,6 +1,7 @@
 package com.ishland.c2me.opts.dfc.common.ir.phase.cfg;
 
 import com.ishland.c2me.opts.dfc.common.ir.GraphContext;
+import com.ishland.c2me.opts.dfc.common.ir.analysis.TypeProvider;
 import com.ishland.c2me.opts.dfc.common.ir.LongUtil;
 import com.ishland.c2me.opts.dfc.common.ir.graph.EdgeAccessor;
 import com.ishland.c2me.opts.dfc.common.ir.graph.IrGraph;
@@ -94,13 +95,13 @@ public class GCMLate implements SchedulePhase {
             verifyReturnOperands(graph, LongUtil.getLow(program), LongUtil.getHigh(program));
         }
         for (int i = 0; i < graph.countPrograms(); i++) {
-            final var cfg = graph.getOrComputeCFGAt(i, CFGAccess.Status.DOMINATOR);
+            final var cfg = context.analyses().cfg(i, CFGAccess.Status.DOMINATOR);
             final var visitor = new ScopeBoundScheduler(context, cfg);
             cfg.getDomTree().walk(visitor);
         }
     }
 
-    private static void verifyReturnOperands(IrGraph graph, int entry, int ret) {
+    private void verifyReturnOperands(IrGraph graph, int entry, int ret) {
         final var values = graph.getValue().getOperands(ret);
         Assertions.assertTrue(values.size() <= 1,
                 "ReturnNode %d must have at most one return value, got %s", ret, values);
@@ -108,6 +109,7 @@ public class GCMLate implements SchedulePhase {
         final var memories = memory.getOperands(ret);
         if (memories.isEmpty()) return;
 
+        final TypeProvider types = context.analyses().types();
         final var entryMemory = memory.getOperands(entry);
         Assertions.assertTrue(!entryMemory.isEmpty()
                         && graph.getNode(entryMemory.getInt(0)) instanceof FunctionNode,
@@ -116,7 +118,7 @@ public class GCMLate implements SchedulePhase {
         final IntSet inputAliases = new IntOpenHashSet();
         for (int argument : memory.getUsages(descriptor)) {
             if (!(graph.getNode(argument) instanceof FunctionArgumentNode)) continue;
-            if (TypeUtil.getMemoryType(graph, argument) instanceof MemoryType type) {
+            if (types.getType(argument) instanceof MemoryType type) {
                 Assertions.assertTrue(type.getAlias() >= 0,
                         "Memory input argument %d must have a concrete alias", argument);
                 inputAliases.add(type.getAlias());
@@ -125,10 +127,9 @@ public class GCMLate implements SchedulePhase {
 
         final IntSet returnedAliases = new IntOpenHashSet();
         for (int returned : memories) {
-            final var type = TypeUtil.getMemoryType(graph, returned);
-            Assertions.assertTrue(type instanceof MemoryType && ((MemoryType) type).getAlias() >= 0,
+            final int alias = TypeUtil.getMemoryType(types, returned).getAlias();
+            Assertions.assertTrue(alias >= 0,
                     "ReturnNode %d memory operand %d must have a concrete memory alias", ret, returned);
-            final int alias = ((MemoryType) type).getAlias();
             Assertions.assertTrue(inputAliases.contains(alias),
                     "ReturnNode %d memory alias %d must correspond to a memory input argument of function %d",
                     ret, alias, descriptor);

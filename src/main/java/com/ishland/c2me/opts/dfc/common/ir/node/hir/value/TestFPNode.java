@@ -1,6 +1,7 @@
 package com.ishland.c2me.opts.dfc.common.ir.node.hir.value;
 
 import com.ishland.c2me.opts.dfc.common.ir.GraphContext;
+import com.ishland.c2me.opts.dfc.common.ir.analysis.TypeProvider;
 import com.ishland.c2me.opts.dfc.common.ir.export.GraphBuilder;
 import com.ishland.c2me.opts.dfc.common.ir.graph.IrGraph;
 import com.ishland.c2me.opts.dfc.common.ir.node.IrNode;
@@ -45,10 +46,10 @@ public enum TestFPNode implements HIRNode {
     }
 
     @Override
-    public IrType compute(IrGraph graph, int id, GraphContext ctx) {
-        final IrType value = TypeUtil.getValueType(graph, IrNode.data(graph, id, 0));
-        final IrType lower = TypeUtil.getValueType(graph, IrNode.data(graph, id, 1));
-        final IrType upper = TypeUtil.getValueType(graph, IrNode.data(graph, id, 2));
+    public IrType compute(IrGraph graph, int id, TypeProvider types, GraphContext ctx) {
+        final IrType value = TypeUtil.getValueType(types, IrNode.data(graph, id, 0));
+        final IrType lower = TypeUtil.getValueType(types, IrNode.data(graph, id, 1));
+        final IrType upper = TypeUtil.getValueType(types, IrNode.data(graph, id, 2));
         if (!value.isDetermined() || !lower.isDetermined() || !upper.isDetermined()) {
             return BooleanType.TOP;
         }

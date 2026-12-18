@@ -77,7 +77,7 @@ public final class UniformityAnalysis {
 
         private UniformityAnalysis build() {
             for (int id = 0; id < slots.length; id++) {
-                if (graph.get(id) == null) continue;
+                if (graph.getNode(id) == null) continue;
                 final IrNode node = graph.getNode(id);
                 if (node instanceof KernelArgumentNode argument) {
                     final var owner = (KernelNode) graph.getNode(IrNode.memory(graph, id, 0));

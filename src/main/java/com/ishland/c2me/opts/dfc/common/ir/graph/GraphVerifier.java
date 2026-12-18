@@ -2,6 +2,7 @@ package com.ishland.c2me.opts.dfc.common.ir.graph;
 
 import com.ishland.c2me.opts.dfc.common.ir.GraphContext;
 import com.ishland.c2me.opts.dfc.common.ir.LongUtil;
+import com.ishland.c2me.opts.dfc.common.ir.analysis.TypeProvider;
 import com.ishland.c2me.opts.dfc.common.ir.analysis.UniformityAnalysis;
 import com.ishland.c2me.opts.dfc.common.ir.graph.cfg.CFGAccess;
 import com.ishland.c2me.opts.dfc.common.ir.node.IrNode;
@@ -82,8 +83,8 @@ public final class GraphVerifier {
         verifyConstantPool(graph, start, end, ctx.getConstantPool());
         verifyControlOrdering(graph);
         switch (stage) {
-            case HIR -> verifyHir(graph, start, end);
-            case MIR -> verifyPrograms(graph, start, end);
+            case HIR -> verifyHir(ctx, start, end);
+            case MIR -> verifyPrograms(graph, ctx.analyses().knownTypes(), start, end);
         }
     }
 
@@ -91,7 +92,7 @@ public final class GraphVerifier {
     /// Together with the block rules, this puts every block terminator at slot 0.
     private static void verifyControlOrdering(IrGraph graph) {
         for (int id = 0; id < graph.nodes().size(); id++) {
-            if (graph.get(id) == null || !(graph.getNode(id) instanceof ControlNode)) continue;
+            if (!(graph.getNode(id) instanceof ControlNode)) continue;
             boolean scheduling = false;
             for (int usage : graph.getControl().getUsages(id)) {
                 if (graph.getNode(usage) instanceof ControlNode) {
@@ -106,16 +107,16 @@ public final class GraphVerifier {
     }
 
     private static void verifyBoundaries(IrGraph graph, int start, int end) {
-        check(graph.get(start) != null && graph.getNode(start) == ProgramNode.START,
+        check(graph.getNode(start) != null && graph.getNode(start) == ProgramNode.START,
                 "Program start %d is not ProgramNode.START", start);
-        check(graph.get(end) != null && graph.getNode(end) == ProgramNode.END,
+        check(graph.getNode(end) != null && graph.getNode(end) == ProgramNode.END,
                 "Program end %d is not ProgramNode.END", end);
         check(graph.getControl().getOperands(start).isEmpty(),
                 "Program start %d must not have control inputs", start);
         check(graph.getControl().getUsages(end).isEmpty(),
                 "Program end %d must not have control outputs", end);
         for (int id = 0; id < graph.nodes().size(); id++) {
-            if (graph.get(id) != null && graph.getNode(id) instanceof ProgramNode boundary) {
+            if (graph.getNode(id) instanceof ProgramNode boundary) {
                 check(id == (boundary == ProgramNode.START ? start : end),
                         "Duplicate program boundary node at %d", id);
             }
@@ -125,7 +126,7 @@ public final class GraphVerifier {
     /// The constant pool takes control from START, flows into END and is the
     /// memory source of every pooled constant.
     private static void verifyConstantPool(IrGraph graph, int start, int end, int pool) {
-        check(graph.get(pool) != null && graph.getNode(pool) instanceof ConstantPoolNode,
+        check(graph.getNode(pool) instanceof ConstantPoolNode,
                 "Constant pool %d is not ConstantPoolNode.POOL", pool);
         final IntList operands = graph.getControl().getOperands(pool);
         check(operands.size() == 1 && operands.getInt(0) == start,
@@ -146,7 +147,7 @@ public final class GraphVerifier {
                 "ConstantPoolNode %d must flow into END %d, got %s", pool, end, usages);
         int pools = 0;
         for (int id = 0; id < graph.nodes().size(); id++) {
-            if (graph.get(id) == null) continue;
+            if (graph.getNode(id) == null) continue;
             final IrNode node = graph.getNode(id);
             if (node instanceof ConstantPoolNode) {
                 check(id == pool, "Duplicate ConstantPoolNode at %d", id);
@@ -165,7 +166,9 @@ public final class GraphVerifier {
         check(pools == 1, "Graph must contain exactly one ConstantPoolNode, got %d", pools);
     }
 
-    private static void verifyHir(IrGraph graph, int start, int end) {
+    private static void verifyHir(GraphContext ctx, int start, int end) {
+        final IrGraph graph = ctx.getIrGraph();
+        final TypeProvider types = ctx.analyses().knownTypes();
         final EdgeAccessor control = graph.getControl();
         check(graph.countPrograms() == 0,
                 "HIR value DAGs must not define MIR programs, got %d", graph.countPrograms());
@@ -182,7 +185,7 @@ public final class GraphVerifier {
         }
 
         for (int id = 0; id < graph.nodes().size(); id++) {
-            if (graph.get(id) == null) continue;
+            if (graph.getNode(id) == null) continue;
             final IrNode node = graph.getNode(id);
             if (node instanceof ProgramNode || node instanceof ConstantPoolNode || node instanceof KernelNode
                     || node instanceof GroupNode) {
@@ -220,13 +223,13 @@ public final class GraphVerifier {
                 check(graph.getMemory().getOperands(id).isEmpty() && graph.getMemory().getUsages(id).isEmpty(),
                         "CacheNode %d is a value passthrough and must not have memory edges", id);
             } else if (node instanceof BeardifierNode) {
-                verifyBeardifier(graph, id);
+                verifyBeardifier(graph, types, id);
             } else if (node instanceof ISTable table) {
                 verifyIntervalTable(graph, id, table);
             } else if (node instanceof SplineNode spline) {
-                verifySpline(graph, id, spline);
+                verifySpline(graph, types, id, spline);
             } else if (node instanceof PackedVolumeNode || node instanceof UnpackVolumeNode) {
-                verifyVolumeOperation(graph, id, node);
+                verifyVolumeOperation(graph, types, id, node);
             }
             if (node instanceof KernelArgumentNode argument) {
                 verifyKernelArgument(graph, id, argument);
@@ -235,20 +238,20 @@ public final class GraphVerifier {
             }
         }
         verifyHirDag(graph);
-        final UniformityAnalysis uniformity = UniformityAnalysis.build(graph);
+        final UniformityAnalysis uniformity = ctx.analyses().uniformity();
         for (int id = 0; id < graph.nodes().size(); id++) {
-            if (graph.get(id) == null) continue;
+            if (graph.getNode(id) == null) continue;
             final IrNode node = graph.getNode(id);
             if (node instanceof KernelRootNode) {
                 verifyKernelBody(graph, id, kernelOwner(graph, id));
             } else if (node == KernelInvokeNode.INVOKE) {
-                verifyKernelInvocation(graph, id, uniformity);
+                verifyKernelInvocation(graph, types, id, uniformity);
             } else if (node instanceof InterpolatedNode interpolated) {
-                verifyInterpolated(graph, id, interpolated, uniformity);
+                verifyInterpolated(graph, types, id, interpolated, uniformity);
             } else if (node instanceof IntervalSelectNode selection) {
-                verifyIntervalSelect(graph, id, selection, uniformity);
+                verifyIntervalSelect(graph, types, id, selection, uniformity);
             } else if (node instanceof FindFirstNode search) {
-                verifyPredicateProbe(graph, id, search, uniformity);
+                verifyPredicateProbe(graph, types, id, search, uniformity);
             } else if (node == PackedVolumeNode.PACK) {
                 check(uniformity.isUniform(id), "PackedVolumeNode %d must consume only uniform values", id);
             }
@@ -306,14 +309,14 @@ public final class GraphVerifier {
                 "KernelArgumentNode %d must match signature slot %d of kernel %d", id, slot, owner);
     }
 
-    private static void verifyKernelInvocation(IrGraph graph, int id, UniformityAnalysis uniformity) {
+    private static void verifyKernelInvocation(IrGraph graph, TypeProvider types, int id, UniformityAnalysis uniformity) {
         final IntList memory = graph.getMemory().getOperands(id);
         check(memory.size() == 1 && graph.getNode(memory.getInt(0)) instanceof KernelNode,
                 "Kernel invocation %d must consume exactly one callee as a memory operand", id);
-        verifyInvocationArguments(graph, id, 0, (KernelNode) graph.getNode(memory.getInt(0)), uniformity);
+        verifyInvocationArguments(graph, types, id, 0, (KernelNode) graph.getNode(memory.getInt(0)), uniformity);
     }
 
-    private static void verifyInvocationArguments(IrGraph graph, int id, int firstArgument, KernelNode callee,
+    private static void verifyInvocationArguments(IrGraph graph, TypeProvider types, int id, int firstArgument, KernelNode callee,
                                                   UniformityAnalysis uniformity) {
         final IntList arguments = graph.getValue().getOperands(id);
         final var parameters = callee.parameterTypes();
@@ -324,7 +327,7 @@ public final class GraphVerifier {
                 "Invocation %d must supply a PackedVolumeNode as its first argument to %s", id, callee.name());
         for (int slot = 1; slot < parameters.size(); slot++) {
             final int argument = arguments.getInt(firstArgument + slot);
-            final var type = TypeUtil.getValueType(graph, argument);
+            final var type = TypeUtil.getValueType(types, argument);
             check(type == FormalType.TOP || type.isSimilar(parameters.get(slot)),
                     "Invocation %d argument %d has the wrong type for %s", id, slot, callee.name());
             check(slot >= callee.uniformArgumentCount() || uniformity.isUniform(argument),
@@ -332,12 +335,12 @@ public final class GraphVerifier {
         }
     }
 
-    private static void verifyInterpolated(IrGraph graph, int id, InterpolatedNode interpolated,
+    private static void verifyInterpolated(IrGraph graph, TypeProvider types, int id, InterpolatedNode interpolated,
                                            UniformityAnalysis uniformity) {
-        verifyKernelInvocation(graph, id, uniformity);
+        verifyKernelInvocation(graph, types, id, uniformity);
         final int callee = IrNode.memory(graph, id, 0);
         final KernelNode kernel = (KernelNode) graph.getNode(callee);
-        final var result = TypeUtil.getValueType(graph, callee);
+        final var result = TypeUtil.getValueType(types, callee);
         check(result == FormalType.TOP || result instanceof FloatType,
                 "InterpolatedNode %d requires an f32 kernel", id);
         check(kernel.parameterTypes().size() == 4 && kernel.uniformArgumentCount() == 1,
@@ -349,27 +352,27 @@ public final class GraphVerifier {
             check(kernel.parameterTypes().get(axis + 1) instanceof IntegerType,
                     "InterpolatedNode %d requires an i32 offset on axis %d", id, axis);
             final int cellSize = axis == 1 ? interpolated.cellSizeY() : interpolated.cellSizeXz();
-            final boolean projected = isIntConstant(graph, volume.getInt(axis), 0)
-                    && isIntConstant(graph, volume.getInt(axis + 3), 0)
-                    && isIntConstant(graph, volume.getInt(axis + 6), 1);
-            check(projected || isIntConstant(graph, volume.getInt(axis + 6), cellSize),
+            final boolean projected = isIntConstant(types, volume.getInt(axis), 0)
+                    && isIntConstant(types, volume.getInt(axis + 3), 0)
+                    && isIntConstant(types, volume.getInt(axis + 6), 1);
+            check(projected || isIntConstant(types, volume.getInt(axis + 6), cellSize),
                     "InterpolatedNode %d needs cell stride %d or a projected axis at %d", id, cellSize, axis);
         }
     }
 
-    private static void verifyBeardifier(IrGraph graph, int id) {
+    private static void verifyBeardifier(IrGraph graph, TypeProvider types, int id) {
         final IntList operands = graph.getValue().getOperands(id);
         check(operands.size() == 4 && graph.getNode(operands.getInt(0)) == PackedVolumeNode.PACK,
                 "BeardifierNode %d must consume a packed volume and three offsets", id);
         for (int slot = 1; slot < operands.size(); slot++) {
-            check(TypeUtil.getValueType(graph, operands.getInt(slot)) instanceof IntegerType,
+            check(TypeUtil.getValueType(types, operands.getInt(slot)) instanceof IntegerType,
                     "BeardifierNode %d offset at slot %d must be i32", id, slot);
         }
         check(graph.getMemory().getOperands(id).isEmpty() && graph.getMemory().getUsages(id).isEmpty(),
                 "BeardifierNode %d must have only value edges", id);
     }
 
-    private static void verifyVolumeOperation(IrGraph graph, int id, IrNode node) {
+    private static void verifyVolumeOperation(IrGraph graph, TypeProvider types, int id, IrNode node) {
         final IntList operands = graph.getValue().getOperands(id);
         check(graph.getMemory().getOperands(id).isEmpty() && graph.getMemory().getUsages(id).isEmpty(),
                 "Volume operation %d must have only value edges", id);
@@ -377,23 +380,23 @@ public final class GraphVerifier {
             check(operands.size() == PackedVolumeNode.COMPONENT_COUNT,
                     "PackedVolumeNode %d must consume nine i32 values", id);
             for (int operand : operands) {
-                final var type = TypeUtil.getValueType(graph, operand);
+                final var type = TypeUtil.getValueType(types, operand);
                 check(type instanceof IntegerType,
                         "PackedVolumeNode %d has a non-i32 operand %d", id, operand);
             }
         } else {
-            check(operands.size() == 1 && TypeUtil.getValueType(graph, operands.getInt(0)) == VolumeType.INSTANCE,
+            check(operands.size() == 1 && TypeUtil.getValueType(types, operands.getInt(0)) == VolumeType.INSTANCE,
                     "UnpackVolumeNode %d must consume exactly one volume", id);
         }
     }
 
-    private static void verifyPredicateProbe(IrGraph graph, int id, FindFirstNode search, UniformityAnalysis uniformity) {
+    private static void verifyPredicateProbe(IrGraph graph, TypeProvider types, int id, FindFirstNode search, UniformityAnalysis uniformity) {
         final IntList memory = graph.getMemory().getOperands(id);
         check(memory.size() == 1 && graph.getNode(memory.getInt(0)) instanceof KernelNode,
                 "FindFirstNode %d must consume exactly one predicate kernel", id);
         final int callee = memory.getInt(0);
         final KernelNode predicate = (KernelNode) graph.getNode(callee);
-        final var returnType = TypeUtil.getValueType(graph, callee);
+        final var returnType = TypeUtil.getValueType(types, callee);
         check(returnType == FormalType.TOP || returnType instanceof BooleanType,
                 "FindFirstNode %d needs a boolean predicate", id);
         final IntList operands = graph.getValue().getOperands(id);
@@ -404,19 +407,19 @@ public final class GraphVerifier {
                 "FindFirstNode %d needs a uniform packed volume", id);
         final int axis = search.ordinal();
         final IntList geometry = graph.getValue().getOperands(volume);
-        check(isIntConstant(graph, geometry.getInt(axis), 0)
-                        && isIntConstant(graph, geometry.getInt(axis + 3), 0)
-                        && isIntConstant(graph, geometry.getInt(axis + 6), 1),
+        check(isIntConstant(types, geometry.getInt(axis), 0)
+                        && isIntConstant(types, geometry.getInt(axis + 3), 0)
+                        && isIntConstant(types, geometry.getInt(axis + 6), 1),
                 "FindFirstNode %d needs origin 0, size 0, and stride 1 on its scan axis", id);
 
         final int step = operands.getInt(FindFirstNode.STEP_SLOT);
-        final var stepType = TypeUtil.getValueType(graph, step);
+        final var stepType = TypeUtil.getValueType(types, step);
         check(stepType instanceof IntegerType integer && integer.isConstant() && integer.min() != 0 && uniformity.isUniform(step),
                 "FindFirstNode %d needs a uniform nonzero constant i32 step", id);
         check(uniformity.isUniform(operands.getInt(FindFirstNode.BOTTOM_SLOT)),
                 "FindFirstNode %d needs a uniform bottom bound", id);
         for (int slot = FindFirstNode.BOTTOM_SLOT; slot < FindFirstNode.FIRST_CAPTURE_SLOT; slot++) {
-            check(TypeUtil.getValueType(graph, operands.getInt(slot)) instanceof IntegerType,
+            check(TypeUtil.getValueType(types, operands.getInt(slot)) instanceof IntegerType,
                     "FindFirstNode %d operand %d must be i32", id, slot);
         }
 
@@ -436,17 +439,17 @@ public final class GraphVerifier {
             }
         }
         for (int i = 0; i < captureCount; i++) {
-            final var type = TypeUtil.getValueType(graph, operands.getInt(FindFirstNode.FIRST_CAPTURE_SLOT + i));
+            final var type = TypeUtil.getValueType(types, operands.getInt(FindFirstNode.FIRST_CAPTURE_SLOT + i));
             check(type == FormalType.TOP || type.isSimilar(parameters.get(4 + i)),
                     "FindFirstNode %d capture %d has the wrong type for %s", id, i, predicate.name());
         }
     }
 
-    private static boolean isIntConstant(IrGraph graph, int id, int value) {
-        return TypeUtil.getValueType(graph, id) instanceof IntegerType type && type.isConstant() && type.min() == value;
+    private static boolean isIntConstant(TypeProvider types, int id, int value) {
+        return TypeUtil.getValueType(types, id) instanceof IntegerType type && type.isConstant() && type.min() == value;
     }
 
-    private static void verifyIntervalSelect(IrGraph graph, int id, IntervalSelectNode selection, UniformityAnalysis uniformity) {
+    private static void verifyIntervalSelect(IrGraph graph, TypeProvider types, int id, IntervalSelectNode selection, UniformityAnalysis uniformity) {
         check(!graph.getValue().getOperands(id).isEmpty(), "IntervalSelectNode %d must consume a selector value", id);
         final IntList memory = graph.getMemory().getOperands(id);
         check(memory.size() == 1 && graph.getNode(memory.getInt(0)) instanceof ISTable,
@@ -454,7 +457,7 @@ public final class GraphVerifier {
         final IntList branches = graph.getMemory().getOperands(memory.getInt(0));
         for (int branch : branches) {
             check(graph.getNode(branch) instanceof KernelNode, "IntervalSelectNode %d requires a kernel for branch %d", id, branch);
-            verifyInvocationArguments(graph, id, 1, (KernelNode) graph.getNode(branch), uniformity);
+            verifyInvocationArguments(graph, types, id, 1, (KernelNode) graph.getNode(branch), uniformity);
         }
         if (selection == IntervalSelectNode.RANGE_CHOICE) {
             check(branches.size() == 3 && branches.getInt(0) == branches.getInt(2),
@@ -462,7 +465,7 @@ public final class GraphVerifier {
         }
     }
 
-    private static void verifySpline(IrGraph graph, int id, SplineNode spline) {
+    private static void verifySpline(IrGraph graph, TypeProvider types, int id, SplineNode spline) {
         final IntList operands = graph.getValue().getOperands(id);
         int children = 0;
         for (int i = 0; i < spline.size(); i++) {
@@ -471,7 +474,7 @@ public final class GraphVerifier {
         check(operands.size() == 1 + children,
                 "SplineNode %d requires a coordinate and %d child values, got %d operands", id, children, operands.size());
         for (int slot = 0; slot < operands.size(); slot++) {
-            final var type = TypeUtil.getValueType(graph, operands.getInt(slot));
+            final var type = TypeUtil.getValueType(types, operands.getInt(slot));
             check(type == FormalType.TOP || type instanceof FloatType,
                     "SplineNode %d operand %d must be f32, got %s", id, slot, type);
         }
@@ -496,7 +499,7 @@ public final class GraphVerifier {
         final int[] remaining = new int[graph.nodes().size()];
         final IntArrayList ready = new IntArrayList();
         for (int id = 0; id < remaining.length; id++) {
-            if (graph.get(id) == null) continue;
+            if (graph.getNode(id) == null) continue;
             remaining[id] = graph.getValue().getOperands(id).size() + graph.getMemory().getOperands(id).size();
             if (remaining[id] == 0) ready.add(id);
         }
@@ -546,7 +549,7 @@ public final class GraphVerifier {
         }
     }
 
-    private static void verifyPrograms(IrGraph graph, int start, int end) {
+    private static void verifyPrograms(IrGraph graph, TypeProvider types, int start, int end) {
         final EdgeAccessor control = graph.getControl();
         final String entryKind = "FunctionBeginNode";
 
@@ -590,7 +593,7 @@ public final class GraphVerifier {
 
         // Per-node structural rules
         for (int id = 0; id < graph.nodes().size(); id++) {
-            if (graph.get(id) == null) continue;
+            if (graph.getNode(id) == null) continue;
             final IrNode node = graph.getNode(id);
             check(!(node instanceof HIRNode),
                     "MIR graph must not contain HIR node %s at %d", name(graph, id), id);
@@ -620,7 +623,7 @@ public final class GraphVerifier {
 
         // Every control node belongs to a program
         for (int id = 0; id < graph.nodes().size(); id++) {
-            if (graph.get(id) == null) continue;
+            if (graph.getNode(id) == null) continue;
             final IrNode node = graph.getNode(id);
             if (node instanceof ControlNode && !(node instanceof ProgramNode)
                     && !(node instanceof ConstantPoolNode)) {
@@ -631,7 +634,7 @@ public final class GraphVerifier {
         // Build loop analyses only after control structure, ordering, and
         // program ownership have been validated.
         for (int i = 0; i < graph.countPrograms(); i++) {
-            verifyLoopConditions(graph, i);
+            verifyLoopConditions(graph, types, i);
         }
     }
 
@@ -693,7 +696,7 @@ public final class GraphVerifier {
         int blockEnd = -1;
         for (int i = 0; i < usages.size(); i++) {
             final int usage = usages.getInt(i);
-            if (graph.get(usage) == null || !(graph.getNode(usage) instanceof ControlNode)) continue;
+            if (!(graph.getNode(usage) instanceof ControlNode)) continue;
             check(blockEnd == -1,
                     "BeginBlockNode %d has multiple control successors: %d and %d", id, blockEnd, usage);
             blockEnd = usage;
@@ -727,7 +730,7 @@ public final class GraphVerifier {
 
     /// Uses the shared CFG analysis with a fresh result, so verification does
     /// not depend on whether a caller invalidated the graph's cached analyses.
-    private static void verifyLoopConditions(IrGraph graph, int programIndex) {
+    private static void verifyLoopConditions(IrGraph graph, TypeProvider types, int programIndex) {
         final var cfg = CFGAccess.build(graph, programIndex, null, CFGAccess.Status.LOOP_BODY);
         final var headers = cfg.loopHeaderIterator();
         while (headers.hasNext()) {
@@ -738,7 +741,7 @@ public final class GraphVerifier {
                 if (!(graph.getNode(branch) instanceof IfBranchNode)) continue;
                 final IntList operands = graph.getValue().getOperands(branch);
                 if (operands.size() != 1) continue;
-                final var condition = TypeUtil.getValueType(graph, operands.getInt(0));
+                final var condition = TypeUtil.getValueType(types, operands.getInt(0));
                 final IntList successors = cfg.getCFG().getUsages(block);
                 final boolean trueContinues = blocks.get(successors.getInt(0));
                 final boolean falseContinues = blocks.get(successors.getInt(1));
@@ -762,7 +765,7 @@ public final class GraphVerifier {
             final IntList next = backward ? control.getOperands(stack.popInt()) : control.getUsages(stack.popInt());
             for (int i = 0; i < next.size(); i++) {
                 final int id = next.getInt(i);
-                if (graph.get(id) == null || !(graph.getNode(id) instanceof ControlNode)
+                if (!(graph.getNode(id) instanceof ControlNode)
                         || graph.getNode(id) instanceof ProgramNode) continue;
                 if (visited.get(id)) continue;
                 visited.set(id);
@@ -787,11 +790,11 @@ public final class GraphVerifier {
         final var operands = graph.getMemory().getOperands(id);
         for (int i = 0; i < operands.size(); i++) {
             final int operand = operands.getInt(i);
-            final var state = graph.get(operand);
-            if (state != null && state.node() instanceof FunctionNode function) {
+            final var state = graph.getNode(operand);
+            if (state instanceof FunctionNode function) {
                 return function.name();
             }
-            if (state != null && state.node() instanceof KernelNode descriptor) {
+            if (state instanceof KernelNode descriptor) {
                 return descriptor.name();
             }
         }

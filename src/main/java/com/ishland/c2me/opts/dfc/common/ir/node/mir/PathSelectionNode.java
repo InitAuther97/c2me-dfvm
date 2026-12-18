@@ -1,6 +1,7 @@
 package com.ishland.c2me.opts.dfc.common.ir.node.mir;
 
 import com.ishland.c2me.opts.dfc.common.ir.GraphContext;
+import com.ishland.c2me.opts.dfc.common.ir.analysis.TypeProvider;
 import com.ishland.c2me.opts.dfc.common.ir.export.GraphBuilder;
 import com.ishland.c2me.opts.dfc.common.ir.graph.EdgeAccessor;
 import com.ishland.c2me.opts.dfc.common.ir.graph.IrGraph;
@@ -16,10 +17,10 @@ public abstract class PathSelectionNode implements MIRNode {
 
     protected abstract EdgeAccessor getEdgeForSelection(IrGraph graph);
 
-    protected abstract IrType getTypeForSelection(IrGraph graph, int input);
+    protected abstract IrType getTypeForSelection(TypeProvider types, int input);
 
-    protected BranchType getBranchType(IrGraph graph, int id) {
-        return (BranchType) graph.getType(graph.getControl().getOperands(id).getInt(0));
+    protected BranchType getBranchType(IrGraph graph, int id, TypeProvider types) {
+        return (BranchType) types.getType(graph.getControl().getOperands(id).getInt(0));
     }
 
     public static boolean isBranchSelection(IrNode node) {
@@ -42,12 +43,12 @@ public abstract class PathSelectionNode implements MIRNode {
     }
 
     @Override
-    public IrType compute(IrGraph graph, int id, GraphContext ctx) {
+    public IrType compute(IrGraph graph, int id, TypeProvider types, GraphContext ctx) {
         final var control = graph.getControl().getOperands(id).getInt(0);
         final var value = getEdgeForSelection(graph).getOperands(id);
-        final var branch = (BranchType) graph.getType(control);
-        final var left = getTypeForSelection(graph, value.getInt(0));
-        final var right = getTypeForSelection(graph, value.getInt(1));
+        final var branch = (BranchType) types.getType(control);
+        final var left = getTypeForSelection(types, value.getInt(0));
+        final var right = getTypeForSelection(types, value.getInt(1));
         return switch (branch.getBranch()) {
             case 0 -> left.meet(right);
             case 1 -> left;
@@ -59,7 +60,7 @@ public abstract class PathSelectionNode implements MIRNode {
 
     @Override
     public boolean optimize(IrGraph graph, int id, Canonicalizer canonicalizer, GraphContext ctx) {
-        final var branch = getBranchType(graph, id);
+        final var branch = getBranchType(graph, id, canonicalizer.types());
         final int type = branch.getBranch();
         if (type == 0 || type == 3) {
             // Both sides are dead; can't do anything but wait until we're dead.

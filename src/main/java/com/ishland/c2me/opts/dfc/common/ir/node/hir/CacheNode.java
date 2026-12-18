@@ -1,6 +1,7 @@
 package com.ishland.c2me.opts.dfc.common.ir.node.hir;
 
 import com.ishland.c2me.opts.dfc.common.ir.GraphContext;
+import com.ishland.c2me.opts.dfc.common.ir.analysis.TypeProvider;
 import com.ishland.c2me.opts.dfc.common.ir.graph.IrGraph;
 import com.ishland.c2me.opts.dfc.common.ir.type.IrType;
 import com.ishland.c2me.opts.dfc.common.ir.type.util.TypeUtil;
@@ -15,9 +16,9 @@ public enum CacheNode implements MarkerHIRNode {
     INSTANCE;
 
     @Override
-    public IrType compute(IrGraph graph, int id, GraphContext ctx) {
+    public IrType compute(IrGraph graph, int id, TypeProvider types, GraphContext ctx) {
         final var operands = graph.getValue().getOperands(id);
         Assertions.assertTrue(operands.size() == 1, "cache must have exactly one value operand");
-        return TypeUtil.getValueType(graph, operands.getInt(0));
+        return TypeUtil.getValueType(types, operands.getInt(0));
     }
 }

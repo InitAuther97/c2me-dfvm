@@ -22,7 +22,7 @@ public interface CommonOp extends IrNode {
         int replacement = foldOrSimplify(graph, id, canonicalizer);
         if (replacement == -1) {
             // A range can prove a constant result even for variable inputs, e.g. x % 1.
-            replacement = switch (TypeUtil.getValueType(graph, id)) {
+            replacement = switch (TypeUtil.getValueType(canonicalizer.types(), id)) {
                 case IntegerType type when type.isConstant() -> graph.addNode(new IntConstantNode(type.min()));
                 case FloatType type when type.isConstant() -> graph.addNode(new FloatConstantNode(type.min()));
                 case DoubleType type when type.isConstant() -> graph.addNode(new DoubleConstantNode(type.min()));

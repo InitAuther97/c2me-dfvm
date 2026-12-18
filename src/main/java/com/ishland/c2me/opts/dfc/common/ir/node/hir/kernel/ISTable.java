@@ -1,6 +1,7 @@
 package com.ishland.c2me.opts.dfc.common.ir.node.hir.kernel;
 
 import com.ishland.c2me.opts.dfc.common.ir.GraphContext;
+import com.ishland.c2me.opts.dfc.common.ir.analysis.TypeProvider;
 import com.ishland.c2me.opts.dfc.common.ir.graph.IrGraph;
 import com.ishland.c2me.opts.dfc.common.ir.node.hir.MarkerHIRNode;
 import com.ishland.c2me.opts.dfc.common.ir.type.IrType;
@@ -32,10 +33,10 @@ public record ISTable(FloatList thresholds) implements MarkerHIRNode {
     }
 
     @Override
-    public IrType compute(IrGraph graph, int id, GraphContext ctx) {
+    public IrType compute(IrGraph graph, int id, TypeProvider types, GraphContext ctx) {
         IrType result = FloatType.TOP;
         for (int branch : graph.getMemory().getOperands(id)) {
-            final IrType branchType = TypeUtil.getValueType(graph, branch);
+            final IrType branchType = TypeUtil.getValueType(types, branch);
             if (!branchType.isDetermined()) return FloatType.TOP;
             result = result.meet(branchType);
         }

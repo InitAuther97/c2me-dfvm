@@ -1,6 +1,7 @@
 package com.ishland.c2me.opts.dfc.common.ir.node.hir.value;
 
 import com.ishland.c2me.opts.dfc.common.ir.GraphContext;
+import com.ishland.c2me.opts.dfc.common.ir.analysis.TypeProvider;
 import com.ishland.c2me.opts.dfc.common.ir.export.GraphBuilder;
 import com.ishland.c2me.opts.dfc.common.ir.graph.IrGraph;
 import com.ishland.c2me.opts.dfc.common.ir.node.IrNode;
@@ -31,10 +32,10 @@ public record ScaleNegativeFPNode(double negativeFactor) implements HIRNode, FPU
     }
 
     @Override
-    public IrType compute(IrGraph graph, int id, GraphContext ctx) {
+    public IrType compute(IrGraph graph, int id, TypeProvider types, GraphContext ctx) {
         final var operands = graph.getValue().getOperands(id);
         Assertions.assertTrue(operands.size() == 1, "ScaleNegativeFPNode must have exactly one value operand");
-        final IrType input = TypeUtil.getValueType(graph, operands.getInt(0));
+        final IrType input = TypeUtil.getValueType(types, operands.getInt(0));
         if (!input.isDetermined()) return input;
         return switch (input) {
             case FloatType type -> computeRange(type.min(), type.max(), true);

@@ -1,6 +1,7 @@
 package com.ishland.c2me.opts.dfc.common.ir.node.hir.kernel;
 
 import com.ishland.c2me.opts.dfc.common.ir.GraphContext;
+import com.ishland.c2me.opts.dfc.common.ir.analysis.TypeProvider;
 import com.ishland.c2me.opts.dfc.common.ir.export.GraphBuilder;
 import com.ishland.c2me.opts.dfc.common.ir.graph.IrGraph;
 import com.ishland.c2me.opts.dfc.common.ir.node.IrNode;
@@ -27,14 +28,14 @@ public enum KernelInvokeNode implements HIRNode {
     }
 
     @Override
-    public IrType compute(IrGraph graph, int id, GraphContext ctx) {
+    public IrType compute(IrGraph graph, int id, TypeProvider types, GraphContext ctx) {
         final int callee = IrNode.memory(graph, id, 0);
         final var descriptor = (KernelNode) graph.getNode(callee);
         if (descriptor.foreign() != null) {
             final var arguments = graph.getValue().getOperands(id);
-            return descriptor.foreign().computeType(slot -> TypeUtil.getValueType(graph, arguments.getInt(slot)));
+            return descriptor.foreign().computeType(slot -> TypeUtil.getValueType(types, arguments.getInt(slot)));
         }
-        return TypeUtil.getValueType(graph, callee);
+        return TypeUtil.getValueType(types, callee);
     }
 
     @Override

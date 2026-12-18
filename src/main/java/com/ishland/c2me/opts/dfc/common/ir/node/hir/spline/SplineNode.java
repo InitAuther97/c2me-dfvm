@@ -1,6 +1,7 @@
 package com.ishland.c2me.opts.dfc.common.ir.node.hir.spline;
 
 import com.ishland.c2me.opts.dfc.common.ir.GraphContext;
+import com.ishland.c2me.opts.dfc.common.ir.analysis.TypeProvider;
 import com.ishland.c2me.opts.dfc.common.ir.export.GraphBuilder;
 import com.ishland.c2me.opts.dfc.common.ir.graph.IrGraph;
 import com.ishland.c2me.opts.dfc.common.ir.node.IrNode;
@@ -169,15 +170,15 @@ public record SplineNode(
 
     /// Mirrors Vanilla's Spline.Implementation.getRange() in one pass over the knots.
     @Override
-    public IrType compute(IrGraph graph, int id, GraphContext ctx) {
+    public IrType compute(IrGraph graph, int id, TypeProvider types, GraphContext ctx) {
         final var operands = graph.getValue().getOperands(id);
-        if (!(TypeUtil.getValueType(graph, operands.getInt(0)) instanceof FloatType coordinate)
+        if (!(TypeUtil.getValueType(types, operands.getInt(0)) instanceof FloatType coordinate)
                 || !coordinate.isDetermined()) return FloatType.TOP;
 
         int slot = 1;
         float prevMin = values[0], prevMax = values[0];
         if (hasChild(0)) {
-            if (!(TypeUtil.getValueType(graph, operands.getInt(slot++)) instanceof FloatType child)
+            if (!(TypeUtil.getValueType(types, operands.getInt(slot++)) instanceof FloatType child)
                     || !child.isDetermined()) return FloatType.TOP;
             prevMin = child.min();
             prevMax = child.max();
@@ -195,7 +196,7 @@ public record SplineNode(
         for (int i = 1; i <= last; i++) {
             float knotMin = values[i], knotMax = values[i];
             if (hasChild(i)) {
-                if (!(TypeUtil.getValueType(graph, operands.getInt(slot++)) instanceof FloatType child)
+                if (!(TypeUtil.getValueType(types, operands.getInt(slot++)) instanceof FloatType child)
                         || !child.isDetermined()) return FloatType.TOP;
                 knotMin = child.min();
                 knotMax = child.max();
@@ -248,7 +249,7 @@ public record SplineNode(
 
         final int foldedFeatures = hasChildren ? features : features | CONSTANT_TABLE;
         final int replacement = graph.addNode(
-                new SplineNode(derivatives, locations, folded, foldedFeatures), graph.getType(id));
+                new SplineNode(derivatives, locations, folded, foldedFeatures));
         value.appendEdge(operands.getInt(0), replacement);
         for (int i = 1; i < operands.size(); i++) {
             final int child = operands.getInt(i);

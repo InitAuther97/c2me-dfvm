@@ -1,6 +1,7 @@
 package com.ishland.c2me.opts.dfc.common.ir.node.hir.kernel;
 
 import com.ishland.c2me.opts.dfc.common.ir.GraphContext;
+import com.ishland.c2me.opts.dfc.common.ir.analysis.TypeProvider;
 import com.ishland.c2me.opts.dfc.common.ir.export.GraphBuilder;
 import com.ishland.c2me.opts.dfc.common.ir.graph.IrGraph;
 import com.ishland.c2me.opts.dfc.common.ir.node.IrNode;
@@ -48,10 +49,10 @@ public enum FindFirstNode implements HIRNode {
     }
 
     @Override
-    public IrType compute(IrGraph graph, int id, GraphContext ctx) {
-        final var step = operandType(graph, id, STEP_SLOT);
-        final var bottom = operandType(graph, id, BOTTOM_SLOT);
-        final var top = operandType(graph, id, TOP_SLOT);
+    public IrType compute(IrGraph graph, int id, TypeProvider types, GraphContext ctx) {
+        final var step = operandType(graph, types, id, STEP_SLOT);
+        final var bottom = operandType(graph, types, id, BOTTOM_SLOT);
+        final var top = operandType(graph, types, id, TOP_SLOT);
         if (!step.isConstant() || step.min() == 0 || !bottom.isDetermined() || !top.isDetermined()) {
             return IntegerType.TOP;
         }
@@ -63,9 +64,10 @@ public enum FindFirstNode implements HIRNode {
 
     @Override
     public boolean optimize(IrGraph graph, int id, Canonicalizer canonicalizer, GraphContext ctx) {
-        final var step = operandType(graph, id, STEP_SLOT);
-        final var bottom = operandType(graph, id, BOTTOM_SLOT);
-        final var top = operandType(graph, id, TOP_SLOT);
+        final TypeProvider types = canonicalizer.types();
+        final var step = operandType(graph, types, id, STEP_SLOT);
+        final var bottom = operandType(graph, types, id, BOTTOM_SLOT);
+        final var top = operandType(graph, types, id, TOP_SLOT);
         if (!step.isConstant() || step.min() == 0 || !bottom.isDetermined() || !top.isDetermined()) return false;
         // At equality even a successful probe can only return the destination.
         if (top.max() > bottom.min()) return false;
@@ -74,8 +76,8 @@ public enum FindFirstNode implements HIRNode {
         return true;
     }
 
-    private static IntegerType operandType(IrGraph graph, int id, int slot) {
-        return (IntegerType) TypeUtil.getValueType(graph, IrNode.data(graph, id, slot));
+    private static IntegerType operandType(IrGraph graph, TypeProvider types, int id, int slot) {
+        return (IntegerType) TypeUtil.getValueType(types, IrNode.data(graph, id, slot));
     }
 
     @Override

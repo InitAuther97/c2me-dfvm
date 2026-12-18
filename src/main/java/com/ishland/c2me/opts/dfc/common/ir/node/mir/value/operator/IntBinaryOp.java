@@ -14,8 +14,8 @@ public interface IntBinaryOp extends IntCommonOp {
         final var operands = graph.getValue().getOperands(id);
         final int lhs = operands.getInt(0);
         final int rhs = operands.getInt(1);
-        final var left = (IntegerType) TypeUtil.getValueType(graph, lhs);
-        final var right = (IntegerType) TypeUtil.getValueType(graph, rhs);
+        final var left = (IntegerType) TypeUtil.getValueType(canonicalizer.types(), lhs);
+        final var right = (IntegerType) TypeUtil.getValueType(canonicalizer.types(), rhs);
         if (left.isConstant() && right.isConstant()) {
             // Range inference may widen on overflow even when the wrapped result is exact.
             return graph.addNode(new IntConstantNode(fold(left.min(), right.min())));

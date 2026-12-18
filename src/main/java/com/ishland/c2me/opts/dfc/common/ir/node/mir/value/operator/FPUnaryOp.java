@@ -15,7 +15,7 @@ public interface FPUnaryOp extends FPCommonOp {
     @Override
     default int foldOrSimplify(IrGraph graph, int id, Canonicalizer canonicalizer) {
         final int operand = IrNode.data(graph, id, 0);
-        final IrType input = TypeUtil.getValueType(graph, operand);
+        final IrType input = TypeUtil.getValueType(canonicalizer.types(), operand);
         return switch (input) {
             case FloatType type when type.isConstant() -> foldedConstant(graph, id, fold32(type.min()));
             case DoubleType type when type.isConstant() -> foldedConstant(graph, id, fold64(type.min()));

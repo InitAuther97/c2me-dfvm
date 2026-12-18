@@ -1,6 +1,7 @@
 package com.ishland.c2me.opts.dfc.common.ir.node.mir.value.operator;
 
 import com.ishland.c2me.opts.dfc.common.ir.GraphContext;
+import com.ishland.c2me.opts.dfc.common.ir.analysis.TypeProvider;
 import com.ishland.c2me.opts.dfc.common.ir.export.GraphBuilder;
 import com.ishland.c2me.opts.dfc.common.ir.graph.IrGraph;
 import com.ishland.c2me.opts.dfc.common.ir.node.IrNode;
@@ -19,8 +20,8 @@ public enum AbsFPNode implements ValueOpNode, FPUnaryOp {
     }
 
     @Override
-    public IrType compute(IrGraph graph, int id, GraphContext ctx) {
-        final var input = (FloatType) TypeUtil.getValueType(graph, IrNode.data(graph, id, 0));
+    public IrType compute(IrGraph graph, int id, TypeProvider types, GraphContext ctx) {
+        final var input = (FloatType) TypeUtil.getValueType(types, IrNode.data(graph, id, 0));
         if (!input.isDetermined()) return FloatType.TOP;
 
         final float first = fold32(input.min());

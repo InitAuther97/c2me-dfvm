@@ -2,9 +2,9 @@ package com.ishland.c2me.opts.dfc.common.ir.node.hir.value;
 
 import com.ishland.c2me.opts.dfc.common.ir.CompileFeature;
 import com.ishland.c2me.opts.dfc.common.ir.GraphContext;
+import com.ishland.c2me.opts.dfc.common.ir.analysis.TypeProvider;
 import com.ishland.c2me.opts.dfc.common.ir.export.GraphBuilder;
 import com.ishland.c2me.opts.dfc.common.ir.graph.IrGraph;
-import com.ishland.c2me.opts.dfc.common.ir.graph.value.NodeState;
 import com.ishland.c2me.opts.dfc.common.ir.node.IrNode;
 import com.ishland.c2me.opts.dfc.common.ir.node.hir.HIRNode;
 import com.ishland.c2me.opts.dfc.common.ir.node.mir.value.constant.FloatConstantNode;
@@ -49,10 +49,10 @@ public enum LerpNode implements HIRNode {
     }
 
     @Override
-    public IrType compute(IrGraph graph, int id, GraphContext ctx) {
-        final var alpha = TypeUtil.getValueType(graph, IrNode.data(graph, id, 0));
-        final var start = TypeUtil.getValueType(graph, IrNode.data(graph, id, 1));
-        final var end = TypeUtil.getValueType(graph, IrNode.data(graph, id, 2));
+    public IrType compute(IrGraph graph, int id, TypeProvider types, GraphContext ctx) {
+        final var alpha = TypeUtil.getValueType(types, IrNode.data(graph, id, 0));
+        final var start = TypeUtil.getValueType(types, IrNode.data(graph, id, 1));
+        final var end = TypeUtil.getValueType(types, IrNode.data(graph, id, 2));
         if (!alpha.isDetermined() || !start.isDetermined() || !end.isDetermined()) return FloatType.TOP;
         return FloatUtil.lerp((FloatType) alpha, (FloatType) start, (FloatType) end);
     }
@@ -61,7 +61,7 @@ public enum LerpNode implements HIRNode {
     public boolean optimize(IrGraph graph, int id, Canonicalizer canonicalizer, GraphContext ctx) {
         final int start = IrNode.data(graph, id, 1);
         final int end = IrNode.data(graph, id, 2);
-        if (sameValue(graph, start, end) && canCollapseEqualEndpoints(graph, id, start, ctx)) {
+        if (sameValue(graph, start, end) && canCollapseEqualEndpoints(graph, id, start, canonicalizer.types(), ctx)) {
             IrNode.transferDownstream(graph.getValue(), id, start, canonicalizer);
             return true;
         }
@@ -73,10 +73,10 @@ public enum LerpNode implements HIRNode {
             IrNode.transferDownstream(graph.getValue(), id, value == 0.0f ? start : end, canonicalizer);
             return true;
         }
-        if (maySelectEndpoint(TypeUtil.getValueType(graph, alpha))) {
+        if (maySelectEndpoint(TypeUtil.getValueType(canonicalizer.types(), alpha))) {
             return false;
         }
-        graph.replaceNode(id, new NodeState(LERP, graph.get(id).type()));
+        graph.replaceNode(id, LERP);
         return true;
     }
 
@@ -87,15 +87,15 @@ public enum LerpNode implements HIRNode {
                 && Float.floatToIntBits(constant) == Float.floatToIntBits(constant1);
     }
 
-    private boolean canCollapseEqualEndpoints(IrGraph graph, int id, int start, GraphContext ctx) {
+    private boolean canCollapseEqualEndpoints(IrGraph graph, int id, int start, TypeProvider types, GraphContext ctx) {
         if (ctx.isFeatureEnabled(CompileFeature.UNSAFE_MATH)) return true;
-        if (!(TypeUtil.getValueType(graph, IrNode.data(graph, id, 0)) instanceof FloatType alpha)
+        if (!(TypeUtil.getValueType(types, IrNode.data(graph, id, 0)) instanceof FloatType alpha)
                 || !alpha.isDetermined()) {
             return false;
         }
         if (exact && alpha.isConstant() && alpha.min() == 1.0f) return true;
         if (!Float.isFinite(alpha.min()) || !Float.isFinite(alpha.max())) return false;
-        if (!(TypeUtil.getValueType(graph, start) instanceof FloatType value)
+        if (!(TypeUtil.getValueType(types, start) instanceof FloatType value)
                 || !value.isDetermined()
                 || !Float.isFinite(value.min()) || !Float.isFinite(value.max())) {
             return false;

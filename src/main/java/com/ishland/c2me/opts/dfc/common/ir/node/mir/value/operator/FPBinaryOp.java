@@ -16,8 +16,8 @@ public interface FPBinaryOp extends FPCommonOp {
         final var operands = graph.getValue().getOperands(id);
         final int lhs = operands.getInt(0);
         final int rhs = operands.getInt(1);
-        final IrType left = TypeUtil.getValueType(graph, lhs);
-        final IrType right = TypeUtil.getValueType(graph, rhs);
+        final IrType left = TypeUtil.getValueType(canonicalizer.types(), lhs);
+        final IrType right = TypeUtil.getValueType(canonicalizer.types(), rhs);
         if (left instanceof FloatType a && right instanceof FloatType b && a.isConstant() && b.isConstant()) {
             return foldedConstant(graph, id, fold32(a.min(), b.min()));
         }

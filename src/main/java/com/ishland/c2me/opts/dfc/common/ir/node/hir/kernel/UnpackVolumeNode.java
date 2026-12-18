@@ -1,6 +1,7 @@
 package com.ishland.c2me.opts.dfc.common.ir.node.hir.kernel;
 
 import com.ishland.c2me.opts.dfc.common.ir.GraphContext;
+import com.ishland.c2me.opts.dfc.common.ir.analysis.TypeProvider;
 import com.ishland.c2me.opts.dfc.common.ir.graph.IrGraph;
 import com.ishland.c2me.opts.dfc.common.ir.node.IrNode;
 import com.ishland.c2me.opts.dfc.common.ir.node.hir.MarkerHIRNode;
@@ -22,10 +23,10 @@ public enum UnpackVolumeNode implements MarkerHIRNode {
     }
 
     @Override
-    public IrType compute(IrGraph graph, int id, GraphContext ctx) {
+    public IrType compute(IrGraph graph, int id, TypeProvider types, GraphContext ctx) {
         final int volume = IrNode.data(graph, id, 0);
         if (graph.getNode(volume) == PackedVolumeNode.PACK) {
-            final IrType type = TypeUtil.getValueType(graph, IrNode.data(graph, volume, ordinal()));
+            final IrType type = TypeUtil.getValueType(types, IrNode.data(graph, volume, ordinal()));
             if (type instanceof IntegerType) return type;
         }
         return IntegerType.BOT;

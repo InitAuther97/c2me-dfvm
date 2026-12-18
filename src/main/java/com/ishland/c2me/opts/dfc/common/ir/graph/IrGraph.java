@@ -1,15 +1,12 @@
 package com.ishland.c2me.opts.dfc.common.ir.graph;
 
 import com.ishland.c2me.opts.dfc.common.ir.LongUtil;
-import com.ishland.c2me.opts.dfc.common.ir.graph.cfg.CFGAccess;
-import com.ishland.c2me.opts.dfc.common.ir.graph.value.NodeState;
 import com.ishland.c2me.opts.dfc.common.ir.node.IrNode;
 import com.ishland.c2me.opts.dfc.common.ir.node.hir.kernel.KernelNode;
 import com.ishland.c2me.opts.dfc.common.ir.node.mir.cfg.FunctionBeginNode;
 import com.ishland.c2me.opts.dfc.common.ir.node.mir.cfg.ReturnNode;
 import com.ishland.c2me.opts.dfc.common.ir.node.mir.value.constant.ConstantNode;
 import com.ishland.c2me.opts.dfc.common.ir.node.mir.value.function.FunctionNode;
-import com.ishland.c2me.opts.dfc.common.ir.type.IrType;
 import com.ishland.flowsched.util.Assertions;
 import it.unimi.dsi.fastutil.ints.*;
 import it.unimi.dsi.fastutil.longs.LongArrayList;
@@ -18,10 +15,12 @@ import it.unimi.dsi.fastutil.objects.ReferenceLists;
 
 import java.util.List;
 import java.util.NoSuchElementException;
+import java.util.Objects;
 
 public class IrGraph {
 
-    private final ReferenceArrayList<NodeState> nodes = new ReferenceArrayList<>();
+    private final ReferenceArrayList<IrNode> nodes = new ReferenceArrayList<>();
+    private final List<IrNode> view = ReferenceLists.unmodifiable(nodes);
     private final IntArrayList availableIds = new IntArrayList();
 
     private final EdgeList control = new EdgeList();
@@ -29,14 +28,12 @@ public class IrGraph {
     private final EdgeList memory  = new EdgeList();
 
     private final LongArrayList programs; // high: end (32bit) | begin (32bit)
-    private final ReferenceArrayList<CFGAccess> cfgs;
 
     private int size, modCount;
     private int constantPool = -1;
 
     public IrGraph() {
         programs = new LongArrayList();
-        cfgs = new ReferenceArrayList<>();
     }
 
     protected IrGraph(IrGraph graph) {
@@ -46,7 +43,6 @@ public class IrGraph {
         this.value.copyFrom(graph.value);
         this.memory.copyFrom(graph.memory);
         this.programs = graph.programs.clone();
-        this.cfgs = graph.cfgs.clone();
         this.size = graph.size;
         this.modCount = 0;
         this.constantPool = graph.constantPool;
@@ -56,6 +52,7 @@ public class IrGraph {
     /// operand.
     public void setConstantPool(int constantPool) {
         this.constantPool = constantPool;
+        modCount++;
     }
 
     /// Registers an executable MIR function. HIR value DAGs use kernel roots
@@ -67,7 +64,7 @@ public class IrGraph {
         Assertions.assertTrue(idx < 0, "Program starts with %d already exists", begin);
         final int realIdx = ~idx;
         programs.add(realIdx, LongUtil.make(begin, end));
-        cfgs.add(realIdx, null);
+        modCount++;
     }
 
     public int getProgramEnd(int begin) {
@@ -84,53 +81,13 @@ public class IrGraph {
         return programs.getLong(i);
     }
 
-    public <T extends CFGAccess> T getOrComputeCFG(int begin, CFGAccess.Status<T> status) {
-        final int idx = LongUtil.findByLow(programs.elements(), begin, 0, programs.size());
-        Assertions.assertTrue(idx >= 0, "Program starts with %d not found", begin);
-        return getOrComputeCFGAt(idx, status);
-    }
-
-    public void invalidateCFG(int begin) {
-        final int idx = LongUtil.findByLow(programs.elements(), begin, 0, programs.size());
-        Assertions.assertTrue(idx >= 0, "Program starts with %d not found", begin);
-        invalidateCFGAt(idx);
-    }
-
-    public void invalidateCFGAt(int idx) {
-        Assertions.assertTrue(idx < countPrograms(), "Program index overflow");
-        cfgs.set(idx, null);
-    }
-
-    public <T extends CFGAccess> T getOrComputeCFGAt(int idx, CFGAccess.Status<T> status) {
-        final var info = cfgs.get(idx);
-        if (info != null && info.isAtLeast(status))
-            return status.cast(info);
-        final long program = programs.getLong(idx);
-        final var cfg = CFGAccess.build(this, idx, info, status);
-        cfgs.set(idx, cfg);
-        return cfg;
-    }
-
-    public NodeState get(int id) {
+    /// Deleted IDs remain empty until compression.
+    public IrNode getNode(int id) {
         return nodes.get(id);
     }
 
-    public IrNode getNode(int id) {
-        return get(id).node();
-    }
-
-    /// Complete node type, including both results of a memory/value producer.
-    public IrType getType(int id) {
-        return get(id).type();
-    }
-
     public int addNode(IrNode node) {
-        return addNode(node, node.initialType());
-    }
-
-    /// Adds a node whose initial type is known by the caller.
-    public int addNode(IrNode node, IrType initialType) {
-        final int id = allocate(new NodeState(node, initialType));
+        final int id = allocate(Objects.requireNonNull(node));
         if (constantPool != -1 && isPooledConstant(node)) {
             memory.appendEdge(constantPool, id);
         }
@@ -145,11 +102,9 @@ public class IrGraph {
                 || node instanceof FunctionNode;
     }
 
-    protected int allocate(NodeState item) {
-        // We don't want to mess with node index
-        // This preserves some ordering when inserting nodes
-        final int id;
-        id = nodes.size();
+    private int allocate(IrNode item) {
+        // Reuse empty edge storage, while keeping node IDs stable until compression.
+        final int id = nodes.size();
         nodes.add(item);
         control.allocate();
         value.allocate();
@@ -166,22 +121,21 @@ public class IrGraph {
     }
 
     public void removeNode(int id) {
-        if (id >= nodes.size() || availableIds.contains(id)) {
+        if (id < 0 || id >= nodes.size() || nodes.get(id) == null) {
             throw new NoSuchElementException("node to remove");
         }
         if (!isOrphan(id)) {
             throw new IllegalStateException("Attempt to delete live node");
         }
-        // We never remove a node. We do like this so we recycle node lists,
-        // which may save some spaces.
         nodes.set(id, null);
         availableIds.add(id);
         this.size--;
         this.modCount++;
     }
 
-    public void replaceNode(int id, NodeState state) {
-        this.nodes.set(id, state);
+    public void replaceNode(int id, IrNode node) {
+        if (nodes.get(id) == null) throw new NoSuchElementException("Deleted node " + id);
+        this.nodes.set(id, Objects.requireNonNull(node));
         this.modCount++;
     }
 
@@ -197,16 +151,17 @@ public class IrGraph {
         return memory;
     }
 
-    public List<NodeState> nodes() {
-        return ReferenceLists.unmodifiable(nodes);
+    public List<IrNode> nodes() {
+        return view;
     }
 
     public int size() {
         return size;
     }
 
+    /// Structural revision including mutations made through edge accessors.
     public int modCount() {
-        return modCount;
+        return modCount + control.modCount() + value.modCount() + memory.modCount();
     }
 
     private void compressAndCreateMapping(IntList mapping) {
@@ -214,7 +169,7 @@ public class IrGraph {
         // The final list is the index mapping before and after cleaning
         int delta = 0;
         for (int i = 0; i < nodes.size(); i++) {
-            final NodeState node = nodes.get(i);
+            final IrNode node = nodes.get(i);
             if (node != null) {
                 // Put corresponding delta
                 mapping.add(i + delta);
@@ -225,7 +180,8 @@ public class IrGraph {
             mapping.add(-1); // Use invalid value
         }
         this.availableIds.clear();
-        nodes.trim(this.size);
+        nodes.removeElements(this.size, nodes.size());
+        nodes.trim();
     }
 
     public boolean isOrphan(int id) {
@@ -243,6 +199,7 @@ public class IrGraph {
         // Create an id mapping
         final var mapping = new IntArrayList(nodes.size());
         compressAndCreateMapping(mapping);
+        if (constantPool != -1) constantPool = mapping.getInt(constantPool);
         for (int i = 0; i < programs.size(); i++) {
             final long entry = programs.getLong(i);
             final int originalBegin = LongUtil.getLow(entry);

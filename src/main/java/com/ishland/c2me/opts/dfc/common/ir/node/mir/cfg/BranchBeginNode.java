@@ -1,6 +1,7 @@
 package com.ishland.c2me.opts.dfc.common.ir.node.mir.cfg;
 
 import com.ishland.c2me.opts.dfc.common.ir.GraphContext;
+import com.ishland.c2me.opts.dfc.common.ir.analysis.TypeProvider;
 import com.ishland.c2me.opts.dfc.common.ir.export.GraphBuilder;
 import com.ishland.c2me.opts.dfc.common.ir.graph.IrGraph;
 import com.ishland.c2me.opts.dfc.common.ir.node.IrNode;
@@ -31,9 +32,9 @@ public enum BranchBeginNode implements BeginBlockNode {
     }
 
     @Override
-    public IrType compute(IrGraph graph, int id, GraphContext ctx) {
+    public IrType compute(IrGraph graph, int id, TypeProvider types, GraphContext ctx) {
         final int node = IrNode.control(graph, id);
-        final var type = (BranchType) graph.getType(node);
+        final var type = (BranchType) types.getType(node);
         return (type.getBranch() & this.bit) == 0 ? ControlType.DEAD_CONTROL : ControlType.CONTROL;
     }
 

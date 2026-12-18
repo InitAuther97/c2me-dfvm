@@ -1,6 +1,7 @@
 package com.ishland.c2me.opts.dfc.common.ir.node.hir.kernel;
 
 import com.ishland.c2me.opts.dfc.common.ir.GraphContext;
+import com.ishland.c2me.opts.dfc.common.ir.analysis.TypeProvider;
 import com.ishland.c2me.opts.dfc.common.ir.export.GraphBuilder;
 import com.ishland.c2me.opts.dfc.common.ir.graph.IrGraph;
 import com.ishland.c2me.opts.dfc.common.ir.node.IrNode;
@@ -21,8 +22,7 @@ import java.util.List;
 /// type, and the metadata of a foreign implementation, if any.
 ///
 /// A body kernel's actual return type is solved from the value consumed by
-/// its {@link KernelRootNode} (driven by
-/// {@link com.ishland.c2me.opts.dfc.common.ir.phase.hir.HIRCanonicalizationPhase}).
+/// its {@link KernelRootNode} by {@link com.ishland.c2me.opts.dfc.common.ir.analysis.TypeAnalysis}.
 /// That dependency is a lookup, not an edge, so the descriptor stays a root
 /// node of the body and no loop forms through the kernel body. Roots and arguments take
 /// memory edges from this descriptor purely as ownership markers. Invocations
@@ -118,7 +118,7 @@ public record KernelNode(
     }
 
     @Override
-    public IrType compute(IrGraph graph, int id, GraphContext ctx) {
+    public IrType compute(IrGraph graph, int id, TypeProvider types, GraphContext ctx) {
         if (foreign != null) {
             // The shared descriptor keeps the bound over the whole signature.
             return null;
@@ -131,7 +131,7 @@ public record KernelNode(
         if (returned.isEmpty()) {
             return null; // body is still being constructed
         }
-        return TypeUtil.getValueType(graph, returned.getInt(0));
+        return TypeUtil.getValueType(types, returned.getInt(0));
     }
 
     private static int findRoot(IrGraph graph, int id) {

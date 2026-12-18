@@ -1,6 +1,7 @@
 package com.ishland.c2me.opts.dfc.common.ir.node;
 
 import com.ishland.c2me.opts.dfc.common.ir.GraphContext;
+import com.ishland.c2me.opts.dfc.common.ir.analysis.TypeProvider;
 import com.ishland.c2me.opts.dfc.common.ir.export.GraphBuilder;
 import com.ishland.c2me.opts.dfc.common.ir.graph.EdgeAccessor;
 import com.ishland.c2me.opts.dfc.common.ir.graph.value.GraphUtil;
@@ -8,8 +9,6 @@ import com.ishland.c2me.opts.dfc.common.ir.graph.IrGraph;
 import com.ishland.c2me.opts.dfc.common.ir.phase.scalar.Canonicalizer;
 import com.ishland.c2me.opts.dfc.common.ir.type.IrType;
 import com.ishland.c2me.opts.dfc.common.ir.type.util.TypeUtil;
-
-import java.util.logging.Logger;
 
 /// IrNode: node is value based and immutable
 /// It is safe to use the same instance over different nodes
@@ -28,34 +27,31 @@ public interface IrNode {
      * Compute the type for this node, return null if the type does not change.
      * If the returned type equals the original type via {@link IrType#equals(Object)},
      * the type is considered the same.
-     * You should not trigger any recursive {@link #compute} or {@link #optimize}
-     * during the execution of this method.
+     * Do not recursively compute or optimize other nodes.
      *
      * @param graph The graph the node resides in
      * @param id    Node's id
+     * @param types Read-only types for this analysis context
      * @param ctx   Graph context
      * @return computed type, null if no changes
-     * @implNote Read stored types through {@link TypeUtil#getValueType(IrGraph, int)} or
-     * {@link TypeUtil#getMemoryType(IrGraph, int)}, according to the result consumed. Use
-     * {@link IrGraph#getType} only when the complete type is required; never
-     * recursively compute operand types.
+     * @implNote Read stored types through {@link TypeUtil#getValueType(TypeProvider, int)} or
+     * {@link TypeUtil#getMemoryType(TypeProvider, int)}, according to the result consumed. Use
+     * {@link TypeProvider#getType} only when the complete type is required.
      */
-    IrType compute(IrGraph graph, int id, GraphContext ctx);
+    IrType compute(IrGraph graph, int id, TypeProvider types, GraphContext ctx);
 
     /**
      * Try to peephole at this node and make a better replacement.
-     * You should not trigger any recursive {@link #compute} or {@link #optimize}
-     * during the execution of this method.
+     * Do not recursively compute or optimize other nodes.
      *
      * @param graph         The graph the node resides in
      * @param id            Node's id
-     * @param canonicalizer canonicalizer, if you need to add far nodes for optimization
+     * @param canonicalizer supplies the current types and queues additional work
      * @param ctx           graph context, including alias allocation, etc.
      * @return if canonicalizer should add neighbors to work queue
-     * @implNote Read stored types through {@link TypeUtil#getValueType(IrGraph, int)} or
-     * {@link TypeUtil#getMemoryType(IrGraph, int)}, according to the result consumed. Use
-     * {@link IrGraph#getType} only when the complete type is required; never
-     * recursively compute operand types.
+     * @implNote Read stored types through {@link TypeUtil#getValueType(TypeProvider, int)} or
+     * {@link TypeUtil#getMemoryType(TypeProvider, int)}, according to the result consumed. Use
+     * {@link TypeProvider#getType} only when the complete type is required.
      */
     boolean optimize(IrGraph graph, int id, Canonicalizer canonicalizer, GraphContext ctx);
 

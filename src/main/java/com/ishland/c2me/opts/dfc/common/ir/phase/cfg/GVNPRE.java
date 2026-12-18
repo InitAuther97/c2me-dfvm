@@ -17,7 +17,7 @@ public class GVNPRE implements SchedulePhase {
     }
 
     public void schedule(GraphContext graph, int programIndex, BitSet[] scheduling) {
-        final var cfg = graph.getIrGraph().getOrComputeCFGAt(programIndex, CFGAccess.Status.DOMINATOR);
+        final var cfg = graph.analyses().cfg(programIndex, CFGAccess.Status.DOMINATOR);
         final var dom = cfg.getDomTree();
         final var anticIn = new BitSet[scheduling.length];
         final var availOut = new BitSet[scheduling.length];

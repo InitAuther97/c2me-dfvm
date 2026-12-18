@@ -25,7 +25,7 @@ public class SplineSimplifyPhase extends HIRCanonicalizationPhase {
         final IrGraph graph = ctx.getIrGraph();
         final int size = graph.nodes().size();
         for (int id = 0; id < size; id++) {
-            if (graph.get(id) == null || !(graph.getNode(id) instanceof SplineNode spline)) continue;
+            if (!(graph.getNode(id) instanceof SplineNode spline)) continue;
             if (spline.size() == 1) {
                 rewriteSinglePoint(graph, id, spline);
             } else if (spline.size() == 2 && spline.derivative(0) == 0.0f && spline.derivative(1) == 0.0f) {

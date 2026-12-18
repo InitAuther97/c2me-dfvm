@@ -22,8 +22,7 @@ public class HighTierLowering extends RunCanonicalizerPhase implements HighTierP
         final var graph = ctx.getIrGraph();
         final int size = graph.nodes().size();
         for (int id = 0; id < size; id++) {
-            final var state = graph.get(id);
-            if (state != null && state.node() instanceof HIRNode node) {
+            if (graph.getNode(id) instanceof HIRNode node) {
                 node.lowerToMid(graph, id, canonicalizer);
             }
         }

@@ -12,7 +12,7 @@ public interface SchedulePhase extends MidTierPhase {
     default BitSet[] collectNodeScheduling(GraphContext ctx, int programIdx) {
         final var graph = ctx.getIrGraph();
         final var control = graph.getControl();
-        final var cfg = graph.getOrComputeCFGAt(programIdx, CFGAccess.Status.BASIC_BLOCK);
+        final var cfg = ctx.analyses().cfg(programIdx, CFGAccess.Status.BASIC_BLOCK);
         final int size = cfg.countBasicBlocks();
         final var scheduling = new BitSet[size];
         for (int i = 0; i < size; i++) {
@@ -36,7 +36,7 @@ public interface SchedulePhase extends MidTierPhase {
     default void applyNodeScheduling(GraphContext ctx, int programIdx, BitSet[] scheduling) {
         final var graph = ctx.getIrGraph();
         final var control = graph.getControl();
-        final var cfg = graph.getOrComputeCFGAt(programIdx, CFGAccess.Status.BASIC_BLOCK);
+        final var cfg = ctx.analyses().cfg(programIdx, CFGAccess.Status.BASIC_BLOCK);
         final int size = cfg.countBasicBlocks();
         Assertions.assertTrue(size == scheduling.length, "CFG changed before and after node scheduling collection");
         for (int i = 0; i < size; i++) {

@@ -1,6 +1,7 @@
 package com.ishland.c2me.opts.dfc.common.ir.node.mir.value.operator;
 
 import com.ishland.c2me.opts.dfc.common.ir.GraphContext;
+import com.ishland.c2me.opts.dfc.common.ir.analysis.TypeProvider;
 import com.ishland.c2me.opts.dfc.common.ir.export.GraphBuilder;
 import com.ishland.c2me.opts.dfc.common.ir.graph.IrGraph;
 import com.ishland.c2me.opts.dfc.common.ir.phase.scalar.Canonicalizer;
@@ -18,10 +19,10 @@ public enum SubINode implements IntBinaryOp {
     }
 
     @Override
-    public IrType compute(IrGraph graph, int id, GraphContext ctx) {
+    public IrType compute(IrGraph graph, int id, TypeProvider types, GraphContext ctx) {
         final var operands = graph.getValue().getOperands(id);
-        final var left = (IntegerType) TypeUtil.getValueType(graph, operands.getInt(0));
-        final var right = (IntegerType) TypeUtil.getValueType(graph, operands.getInt(1));
+        final var left = (IntegerType) TypeUtil.getValueType(types, operands.getInt(0));
+        final var right = (IntegerType) TypeUtil.getValueType(types, operands.getInt(1));
         return IntUtil.sub(left, right);
     }
 

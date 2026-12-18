@@ -1,6 +1,7 @@
 package com.ishland.c2me.opts.dfc.common.ir.node.hir.kernel;
 
 import com.ishland.c2me.opts.dfc.common.ir.GraphContext;
+import com.ishland.c2me.opts.dfc.common.ir.analysis.TypeProvider;
 import com.ishland.c2me.opts.dfc.common.ir.export.GraphBuilder;
 import com.ishland.c2me.opts.dfc.common.ir.graph.IrGraph;
 import com.ishland.c2me.opts.dfc.common.ir.node.IrNode;
@@ -28,9 +29,9 @@ public record InterpolatedNode(int cellSizeXz, int cellSizeY) implements HIRNode
     }
 
     @Override
-    public IrType compute(IrGraph graph, int id, GraphContext ctx) {
+    public IrType compute(IrGraph graph, int id, TypeProvider types, GraphContext ctx) {
         // Match InterpolatedDensityFunction.getRange() as the callee type stabilizes.
-        final IrType input = TypeUtil.getValueType(graph, IrNode.memory(graph, id, 0));
+        final IrType input = TypeUtil.getValueType(types, IrNode.memory(graph, id, 0));
         return input.isDetermined() ? input : FloatType.TOP;
     }
 

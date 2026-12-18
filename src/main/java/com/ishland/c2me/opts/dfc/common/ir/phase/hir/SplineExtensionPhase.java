@@ -2,7 +2,6 @@ package com.ishland.c2me.opts.dfc.common.ir.phase.hir;
 
 import com.ishland.c2me.opts.dfc.common.ir.GraphContext;
 import com.ishland.c2me.opts.dfc.common.ir.graph.IrGraph;
-import com.ishland.c2me.opts.dfc.common.ir.graph.value.NodeState;
 import com.ishland.c2me.opts.dfc.common.ir.node.IrNode;
 import com.ishland.c2me.opts.dfc.common.ir.node.hir.spline.SplineNode;
 import com.ishland.c2me.opts.dfc.common.ir.phase.HighTierPhase;
@@ -23,14 +22,14 @@ public class SplineExtensionPhase implements HighTierPhase {
     @Override
     public void run() {
         final IrGraph graph = ctx.getIrGraph();
+        final var types = ctx.analyses().types();
         final int size = graph.nodes().size();
         for (int id = 0; id < size; id++) {
-            final var state = graph.get(id);
-            if (state == null || !(state.node() instanceof SplineNode spline)
+            if (!(graph.getNode(id) instanceof SplineNode spline)
                     || spline.hasFeatures(SplineNode.UNIFORM_TABLE) || spline.size() < 2) {
                 continue;
             }
-            final IrType coordinateType = TypeUtil.getValueType(graph, IrNode.data(graph, id, 0));
+            final IrType coordinateType = TypeUtil.getValueType(types, IrNode.data(graph, id, 0));
             if (!(coordinateType instanceof FloatType range) || !range.isDetermined()) {
                 continue; // input range unknown, cannot extend
             }
@@ -52,7 +51,7 @@ public class SplineExtensionPhase implements HighTierPhase {
             if (right && spline.hasChild(last)) {
                 value.appendEdge(operands.getInt(operands.size() - 1), id);
             }
-            graph.replaceNode(id, new NodeState(spline.extend(left, min, right, max), state.type()));
+            graph.replaceNode(id, spline.extend(left, min, right, max));
         }
     }
 }

@@ -2,7 +2,6 @@ package com.ishland.c2me.opts.dfc.common.ir.phase.hir;
 
 import com.ishland.c2me.opts.dfc.common.ir.GraphContext;
 import com.ishland.c2me.opts.dfc.common.ir.graph.IrGraph;
-import com.ishland.c2me.opts.dfc.common.ir.graph.value.NodeState;
 import com.ishland.c2me.opts.dfc.common.ir.node.hir.spline.SplineNode;
 import com.ishland.c2me.opts.dfc.common.ir.phase.HighTierPhase;
 
@@ -19,8 +18,7 @@ public class SplineSpecializePhase implements HighTierPhase {
     public void run() {
         final IrGraph graph = ctx.getIrGraph();
         for (int id = 0; id < graph.nodes().size(); id++) {
-            final var state = graph.get(id);
-            if (state == null || !(state.node() instanceof SplineNode spline)) continue;
+            if (!(graph.getNode(id) instanceof SplineNode spline)) continue;
 
             int features = 0;
             // An inline table has only its coordinate operand.
@@ -30,7 +28,7 @@ public class SplineSpecializePhase implements HighTierPhase {
 
             final SplineNode specialized = spline.withFeatures(features);
             if (specialized != spline) {
-                graph.replaceNode(id, new NodeState(specialized, state.type()));
+                graph.replaceNode(id, specialized);
             }
         }
     }

@@ -39,7 +39,7 @@ public class CacheAdjustmentPhase implements HighTierPhase {
         while (true) {
             int cache = -1;
             for (int id = 0; id < graph.nodes().size(); id++) {
-                if (graph.get(id) == null || !(graph.getNode(id) instanceof CacheNode)) continue;
+                if (!(graph.getNode(id) instanceof CacheNode)) continue;
                 final IntList operands = graph.getValue().getOperands(id);
                 if (operands.size() != 1) {
                     throw new IllegalStateException(

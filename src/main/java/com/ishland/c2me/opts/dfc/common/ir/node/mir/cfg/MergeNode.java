@@ -1,9 +1,9 @@
 package com.ishland.c2me.opts.dfc.common.ir.node.mir.cfg;
 
 import com.ishland.c2me.opts.dfc.common.ir.GraphContext;
+import com.ishland.c2me.opts.dfc.common.ir.analysis.TypeProvider;
 import com.ishland.c2me.opts.dfc.common.ir.export.GraphBuilder;
 import com.ishland.c2me.opts.dfc.common.ir.graph.IrGraph;
-import com.ishland.c2me.opts.dfc.common.ir.graph.value.NodeState;
 import com.ishland.c2me.opts.dfc.common.ir.node.mir.PathSelectionNode;
 import com.ishland.c2me.opts.dfc.common.ir.phase.scalar.Canonicalizer;
 import com.ishland.c2me.opts.dfc.common.ir.type.mir.BranchType;
@@ -23,25 +23,15 @@ public enum MergeNode implements EndBlockNode, BeginBlockNode {
     }
 
     @Override
-    public IrType compute(IrGraph graph, int id, GraphContext ctx) {
+    public IrType compute(IrGraph graph, int id, TypeProvider types, GraphContext ctx) {
         final var operands = graph.getControl().getOperands(id);
         final int first = operands.getInt(0), last = operands.getInt(1);
-        final NodeState node1 = graph.get(first), node2 = graph.get(last);
-        final var type1 = ControlLike.getControl(node1.type());
-        final var type2 = ControlLike.getControl(node2.type());
+        final var type1 = ControlLike.getControl(types.getType(first));
+        final var type2 = ControlLike.getControl(types.getType(last));
         return BranchType.forMerge(type1, type2);
     }
 
-    /**
-     * This method performs self elimination when the condition
-     * for the respective branch node becomes a constant.
-     *
-     * @param graph         The graph the node resides in
-     * @param self          Node's id
-     * @param canonicalizer
-     * @param ctx
-     * @return
-     */
+    /// Remove an unused merge when only one incoming branch is live.
     @Override
     public boolean optimize(IrGraph graph, int self, Canonicalizer canonicalizer, GraphContext ctx) {
         final var control = graph.getControl();
@@ -61,7 +51,7 @@ public enum MergeNode implements EndBlockNode, BeginBlockNode {
         // If both parents are alive, we have nothing to do,
         // because the elimination will be way too complex.
         // This is done in a separate phase.
-        final var type = (BranchType) graph.getType(self);
+        final var type = (BranchType) canonicalizer.types().getType(self);
         final int branch = type.getBranch();
         if (branch == 0 || branch == 3) return false;
 
@@ -70,6 +60,7 @@ public enum MergeNode implements EndBlockNode, BeginBlockNode {
         final int downstream = usages.getInt(0);
         control.removeEdge(self, downstream);
         control.addEdgePair(parent, 0, downstream, 0);
+        canonicalizer.addToWorkQueue(downstream);
         // Now we can be eliminated
         return true;
     }

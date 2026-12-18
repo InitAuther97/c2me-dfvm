@@ -13,7 +13,7 @@ public interface IntUnaryOp extends IntCommonOp {
     @Override
     default int foldOrSimplify(IrGraph graph, int id, Canonicalizer canonicalizer) {
         final int operand = IrNode.data(graph, id, 0);
-        final var input = (IntegerType) TypeUtil.getValueType(graph, operand);
+        final var input = (IntegerType) TypeUtil.getValueType(canonicalizer.types(), operand);
         if (input.isConstant()) return graph.addNode(new IntConstantNode(fold(input.min())));
         return simplify(graph, operand, input, canonicalizer);
     }

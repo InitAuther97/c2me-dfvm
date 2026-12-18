@@ -65,7 +65,6 @@ public class LoopRotation extends MIRCanonicalizationPhase implements SchedulePh
             // Rotating a loop invalidates block indices, so recompute the CFG
             // after each rotation until no qualified loop remains.
             while (rotateFirstQualified(graph, i)) {
-                graph.invalidateCFGAt(i);
                 canonicalize();
             }
         }
@@ -73,7 +72,7 @@ public class LoopRotation extends MIRCanonicalizationPhase implements SchedulePh
 
     private boolean rotateFirstQualified(IrGraph graph, int programIdx) {
         // We compute LoopBody here. This provides us with all blocks we need to inspect.
-        final var cfg = graph.getOrComputeCFGAt(programIdx, CFGAccess.Status.LOOP_BODY);
+        final var cfg = ctx.analyses().cfg(programIdx, CFGAccess.Status.LOOP_BODY);
         final var flowGraph = cfg.getCFG();
         final var control = graph.getControl();
         final var iter = cfg.loopHeaderIterator();

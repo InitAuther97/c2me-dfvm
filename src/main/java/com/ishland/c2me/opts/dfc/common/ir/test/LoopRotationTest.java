@@ -91,7 +91,7 @@ public class LoopRotationTest {
         final int ret = ids[1], H = ids[2], ifOld = ids[3];
         final int latch = ids[6], zero = ids[7], phi = ids[8], vBack = ids[9], cond = ids[10];
 
-        final var cfg = graph.getOrComputeCFGAt(0, CFGAccess.Status.LOOP_BODY);
+        final var cfg = ctx.analyses().cfg(0, CFGAccess.Status.LOOP_BODY);
 
         // Exactly one loop remains, with an empty latch block so the loop
         // does not qualify for rotation again

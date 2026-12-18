@@ -122,10 +122,7 @@ public final class GraphFixture {
 
     // --- Phases ---
 
-    /// Run the canonicalizer over the whole graph repeatedly until the
-    /// graph stops changing. A node whose type just changed is only
-    /// re-visited (and thus optimized) on a later pass, so a single pass
-    /// is not enough to reach a fixpoint.
+    /// Repeat whole-graph canonicalization until there are no structural edits.
     public void canonicalize() {
         int lastModCount;
         do {
@@ -150,7 +147,7 @@ public final class GraphFixture {
     private int[] allLiveNodes() {
         final it.unimi.dsi.fastutil.ints.IntArrayList ids = new it.unimi.dsi.fastutil.ints.IntArrayList();
         for (int id = 0; id < graph.nodes().size(); id++) {
-            if (graph.get(id) != null) {
+            if (graph.getNode(id) != null) {
                 ids.add(id);
             }
         }
@@ -160,7 +157,7 @@ public final class GraphFixture {
     // --- Inspection ---
 
     public IrType typeOf(int id) {
-        return graph.getType(id);
+        return context.analyses().knownTypes().getType(id);
     }
 
     public IrNode nodeAt(int id) {
@@ -168,7 +165,7 @@ public final class GraphFixture {
     }
 
     public boolean isAlive(int id) {
-        return graph.get(id) != null;
+        return graph.getNode(id) != null;
     }
 
     public IntList valueOperands(int id) {
@@ -188,6 +185,6 @@ public final class GraphFixture {
     /// Directly invoke {@link IrNode#compute} on a node, bypassing the
     /// canonicalizer (and thus constant folding).
     public IrType computeType(int id) {
-        return nodeAt(id).compute(graph, id, context);
+        return nodeAt(id).compute(graph, id, context.analyses().knownTypes(), context);
     }
 }

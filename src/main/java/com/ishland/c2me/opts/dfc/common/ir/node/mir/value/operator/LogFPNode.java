@@ -1,6 +1,7 @@
 package com.ishland.c2me.opts.dfc.common.ir.node.mir.value.operator;
 
 import com.ishland.c2me.opts.dfc.common.ir.GraphContext;
+import com.ishland.c2me.opts.dfc.common.ir.analysis.TypeProvider;
 import com.ishland.c2me.opts.dfc.common.ir.export.GraphBuilder;
 import com.ishland.c2me.opts.dfc.common.ir.graph.IrGraph;
 import com.ishland.c2me.opts.dfc.common.ir.node.mir.value.ValueOpNode;
@@ -19,9 +20,9 @@ public enum LogFPNode implements ValueOpNode, FPUnaryOp {
     }
 
     @Override
-    public IrType compute(IrGraph graph, int id, GraphContext ctx) {
+    public IrType compute(IrGraph graph, int id, TypeProvider types, GraphContext ctx) {
         final var operands = graph.getValue().getOperands(id);
-        final var input = TypeUtil.getValueType(graph, operands.getInt(0));
+        final var input = TypeUtil.getValueType(types, operands.getInt(0));
         if (!input.isDetermined()) return initialType();
         if (this == LOG_D) {
             final var type = (DoubleType) input;

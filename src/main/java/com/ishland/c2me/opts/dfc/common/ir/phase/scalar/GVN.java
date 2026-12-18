@@ -43,7 +43,7 @@ public class GVN extends RunCanonicalizerPhase implements IntHash.Strategy, High
         // Definitions first: start from nodes without value or memory
         // operands and collect their usages.
         for (int id = 0; id < graph.nodes().size(); id++) {
-            if (graph.get(id) != null
+            if (graph.getNode(id) != null
                     && value.getOperands(id).isEmpty()
                     && memory.getOperands(id).isEmpty()) {
                 collectPostOrder(id, visited, postOrder);
@@ -51,14 +51,14 @@ public class GVN extends RunCanonicalizerPhase implements IntHash.Strategy, High
         }
         // Covers components without a source, e.g. value cycles through phis.
         for (int id = 0; id < graph.nodes().size(); id++) {
-            if (graph.get(id) != null && !visited.get(id)) {
+            if (graph.getNode(id) != null && !visited.get(id)) {
                 collectPostOrder(id, visited, postOrder);
             }
         }
         // Reverse post order of a def->use walk visits definitions first.
         for (int i = postOrder.size() - 1; i >= 0; i--) {
             final int node = postOrder.getInt(i);
-            if (graph.get(node) == null) continue;
+            if (graph.getNode(node) == null) continue;
             if (!number(node)) continue;
             // Add to canonicalizer for dead code elimination
             enqueue(node);

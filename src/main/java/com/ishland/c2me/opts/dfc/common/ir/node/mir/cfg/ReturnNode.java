@@ -1,6 +1,7 @@
 package com.ishland.c2me.opts.dfc.common.ir.node.mir.cfg;
 
 import com.ishland.c2me.opts.dfc.common.ir.GraphContext;
+import com.ishland.c2me.opts.dfc.common.ir.analysis.TypeProvider;
 import com.ishland.c2me.opts.dfc.common.ir.export.GraphBuilder;
 import com.ishland.c2me.opts.dfc.common.ir.graph.IrGraph;
 import com.ishland.c2me.opts.dfc.common.ir.node.IrNode;
@@ -26,8 +27,8 @@ public enum ReturnNode implements EndBlockNode {
     }
 
     @Override
-    public IrType compute(IrGraph graph, int id, GraphContext ctx) {
-        return ControlLike.getControl(graph.getType(IrNode.control(graph, id)));
+    public IrType compute(IrGraph graph, int id, TypeProvider types, GraphContext ctx) {
+        return ControlLike.getControl(types.getType(IrNode.control(graph, id)));
     }
 
     @Override

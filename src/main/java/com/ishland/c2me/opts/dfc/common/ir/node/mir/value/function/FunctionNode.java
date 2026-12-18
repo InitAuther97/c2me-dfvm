@@ -1,6 +1,7 @@
 package com.ishland.c2me.opts.dfc.common.ir.node.mir.value.function;
 
 import com.ishland.c2me.opts.dfc.common.ir.GraphContext;
+import com.ishland.c2me.opts.dfc.common.ir.analysis.TypeProvider;
 import com.ishland.c2me.opts.dfc.common.ir.export.GraphBuilder;
 import com.ishland.c2me.opts.dfc.common.ir.graph.IrGraph;
 import com.ishland.c2me.opts.dfc.common.ir.node.IrNode;
@@ -17,8 +18,8 @@ import java.util.Objects;
 /// assumed return value type (FormalType.TOP by default), used as this
 /// node's initial type. The actual
 /// return type is solved from the value fed into the ReturnNode of the
-/// program whose entry is linked from this descriptor (driven by
-/// {@link com.ishland.c2me.opts.dfc.common.ir.phase.cfg.MIRCanonicalizationPhase}).
+/// program whose entry is linked from this descriptor by
+/// {@link com.ishland.c2me.opts.dfc.common.ir.analysis.TypeAnalysis}.
 /// A function is not necessarily a kernel: it may have no return value, in
 /// which case its ReturnNode carries no value operand and nothing is solved;
 /// a kernel always computes a value. That dependency is a lookup, not an
@@ -41,7 +42,7 @@ public record FunctionNode(
     }
 
     @Override
-    public IrType compute(IrGraph graph, int id, GraphContext ctx) {
+    public IrType compute(IrGraph graph, int id, TypeProvider types, GraphContext ctx) {
         final int begin = findBegin(graph, id);
         if (begin == -1) {
             return null; // not linked to a function entry yet
@@ -52,7 +53,7 @@ public record FunctionNode(
         if (returned.isEmpty()) {
             return null; // a function may return no value, carrying no value operand
         }
-        return TypeUtil.getValueType(graph, returned.getInt(0));
+        return TypeUtil.getValueType(types, returned.getInt(0));
     }
 
     private static int findBegin(IrGraph graph, int id) {

@@ -11,8 +11,14 @@ import java.util.NoSuchElementException;
 public class EdgeList implements EdgeAccessor {
 
     private int size;
+    private int modCount;
+
     private final ReferenceArrayList<IntList> outgoingEdges = new ReferenceArrayList<>();
     private final ReferenceArrayList<IntList> incomingEdges = new ReferenceArrayList<>();
+
+    int modCount() {
+        return modCount;
+    }
 
     private IntList getOrCreate(ReferenceArrayList<IntList> list, int id) {
         if (id >= size) {
@@ -71,6 +77,7 @@ public class EdgeList implements EdgeAccessor {
 
     @Override
     public void appendEdge(int from, int to) {
+        modCount++;
         final var list1 = getOrCreate(incomingEdges, to);
         final var list2 = getOrCreate(outgoingEdges, from);
         list2.add(to);
@@ -79,6 +86,7 @@ public class EdgeList implements EdgeAccessor {
 
     @Override
     public void removeEdge(int from, int to) {
+        modCount++;
         final var list1 = getOrCreate(incomingEdges, to);
         final var list2 = getOrCreate(outgoingEdges, from);
         if (!list2.rem(to)) {
@@ -91,14 +99,17 @@ public class EdgeList implements EdgeAccessor {
 
     @Override
     public void setIncoming(int node, int index, int operand) {
+        modCount++;
         final var list1 = getOrCreate(incomingEdges, node);
         final var list2 = getOrCreate(outgoingEdges, operand);
+        final int old = list1.set(index, operand);
+        getOrCreate(outgoingEdges, old).rem(node);
         list2.add(node);
-        list1.set(index, operand);
     }
 
     @Override
     public void addEdgePair(int from, int idx, int to, int idx2) {
+        modCount++;
         final var list1 = getOrCreate(incomingEdges, to);
         final var list2 = getOrCreate(outgoingEdges, from);
         list2.add(idx, to);
@@ -107,6 +118,7 @@ public class EdgeList implements EdgeAccessor {
 
     @Override
     public void replaceEdge(int node, int originalOp, int newOp) {
+        modCount++;
         final var list1 = getOrCreate(incomingEdges, node);
         final var list2 = getOrCreate(outgoingEdges, originalOp);
         final var list3 = getOrCreate(outgoingEdges, newOp);
@@ -120,6 +132,7 @@ public class EdgeList implements EdgeAccessor {
 
     @Override
     public void insertEdgeMiddleman(int from, int to, int mid) {
+        modCount++;
         final var list1 = getOrCreate(outgoingEdges, from);
         final var list2 = getOrCreate(incomingEdges, to);
         final var list3 = getOrCreate(outgoingEdges, mid);
@@ -134,6 +147,7 @@ public class EdgeList implements EdgeAccessor {
 
     @Override
     public void insertEdge(int node, int index, int operand) {
+        modCount++;
         final var list1 = getOrCreate(incomingEdges, node);
         final var list2 = getOrCreate(outgoingEdges, operand);
         list1.add(index, operand);
@@ -142,6 +156,7 @@ public class EdgeList implements EdgeAccessor {
 
     @Override
     public void bulkReplaceSrc(int node, Int2IntFunction replace) {
+        modCount++;
         final var list1 = getOrCreate(incomingEdges, node);
         for (int i = 0; i < list1.size(); i++) {
             final int op = list1.getInt(i);
@@ -156,11 +171,17 @@ public class EdgeList implements EdgeAccessor {
 
     @Override
     public void copyFrom(EdgeList other) {
+        modCount++;
         if (!this.outgoingEdges.isEmpty() || !this.incomingEdges.isEmpty()) {
             throw new IllegalStateException("Cannot copy content into an occupied EdgeList");
         }
-        this.outgoingEdges.addAll(other.outgoingEdges);
-        this.incomingEdges.addAll(other.incomingEdges);
+        allocate(other.size);
+        for (int i = 0; i < size; i++) {
+            final var in = other.incomingEdges.get(i);
+            final var out = other.outgoingEdges.get(i);
+            if (!in.isEmpty()) getOrCreate(incomingEdges, i).addAll(in);
+            if (!out.isEmpty()) getOrCreate(outgoingEdges, i).addAll(out);
+        }
     }
 
     @Override
@@ -171,6 +192,7 @@ public class EdgeList implements EdgeAccessor {
 
     @Override
     public void compress(IntList mapping, int actualSize) {
+        modCount++;
         Assertions.assertTrue(actualSize > 0, "actualSize must be > 0");
         // Begin edge rewrite
         final int size = this.outgoingEdges.size();
@@ -182,24 +204,25 @@ public class EdgeList implements EdgeAccessor {
             final var incoming = this.incomingEdges.get(i);
             outgoingEdges.set(mapped, outgoing);
             incomingEdges.set(mapped, incoming);
-            Assertions.assertTrue(outgoing != null && incoming != null, "Why will there be null lists?");
-            assert outgoing != null && incoming != null;
-            for (int j = 0; j < outgoing.size(); j++) {
-                final int origO = outgoing.getInt(j);
-                final int origI = incoming.getInt(j);
-                final int newO = mapping.getInt(origO);
-                final int newI = mapping.getInt(origI);
-                Assertions.assertTrue(newI != -1 && newO != -1, "Found edges from/to dead slots");
-                outgoing.set(j, newO);
-                incoming.set(j, newI);
-            }
+            remap(outgoing, mapping);
+            remap(incoming, mapping);
         }
-        this.outgoingEdges.removeElements(actualSize - 1, size);
-        this.incomingEdges.removeElements(actualSize - 1, size);
+        this.outgoingEdges.removeElements(actualSize, size);
+        this.incomingEdges.removeElements(actualSize, size);
+        this.size = actualSize;
         purge();
     }
 
+    private static void remap(IntList edges, IntList mapping) {
+        for (int i = 0; i < edges.size(); i++) {
+            final int mapped = mapping.getInt(edges.getInt(i));
+            Assertions.assertTrue(mapped != -1, "Found edge to a dead slot");
+            edges.set(i, mapped);
+        }
+    }
+
     public void sortOperands(int node, IntComparator comparator) {
+        modCount++;
         final var result = incomingEdges.get(node);
         if (result == IntLists.EMPTY_LIST) {
             return;
@@ -208,6 +231,7 @@ public class EdgeList implements EdgeAccessor {
     }
 
     public void resetUnsafe() {
+        modCount++;
         for (int i = 0; i < this.outgoingEdges.size(); i++) {
             this.outgoingEdges.get(i).clear(); // EmptyCollection does nothing when cleared
         }

@@ -94,7 +94,7 @@ public class HirGraphTest {
         GraphVerifier.verify(ctx, PhaseStage.HIR);
         Assert.assertEquals(0, ctx.getIrGraph().countPrograms(), "HIR must not register executable programs");
         Assert.assertEquals(IntegerType.range(1, 10),
-                KernelRootNode.ROOT.compute(ctx.getIrGraph(), body.root(), ctx), "Root exposes its result type");
+                KernelRootNode.ROOT.compute(ctx.getIrGraph(), body.root(), ctx.analyses().knownTypes(), ctx), "Root exposes its result type");
     }
 
     public void testRootRequiresDescriptorAndOneResult() {
@@ -219,7 +219,7 @@ public class HirGraphTest {
                         List.of(), new int[0], new ForeignKernelStamp.FixedResult(IntegerType.BOT)));
         final int descriptor = descriptor(graph, foreign);
         GraphVerifier.verify(ctx, PhaseStage.HIR);
-        Assert.assertSame(IntegerType.BOT, graph.getType(descriptor), "Foreign type is declared");
+        Assert.assertSame(IntegerType.BOT, ctx.analyses().types().getType(descriptor), "Foreign type is declared");
         root(ctx, descriptor, graph.addNode(new IntConstantNode(7)));
         expectViolation(ctx, "must own 0 body roots");
     }
@@ -239,9 +239,9 @@ public class HirGraphTest {
         root(ctx, leaf, seven);
         new HIRCanonicalizationPhase(ctx).run();
         GraphVerifier.verify(ctx, PhaseStage.HIR);
-        Assert.assertEquals(IntegerType.constant(7), graph.getType(outer), "Type propagates to outer caller");
-        Assert.assertEquals(IntegerType.constant(7), graph.getType(middle), "Type propagates to middle caller");
-        Assert.assertEquals(IntegerType.constant(7), graph.getType(leaf), "Type is inferred from leaf root");
+        Assert.assertEquals(IntegerType.constant(7), ctx.analyses().types().getType(outer), "Type propagates to outer caller");
+        Assert.assertEquals(IntegerType.constant(7), ctx.analyses().types().getType(middle), "Type propagates to middle caller");
+        Assert.assertEquals(IntegerType.constant(7), ctx.analyses().types().getType(leaf), "Type is inferred from leaf root");
         Assert.assertEquals(0, graph.countPrograms(), "Type inference must not need a MIR program table");
     }
 
@@ -271,7 +271,7 @@ public class HirGraphTest {
         final Canonicalizer canonicalizer = new Canonicalizer(ctx);
         for (int id = 0; id < graph.nodes().size(); id++) canonicalizer.addToWorkQueue(id);
         canonicalizer.run();
-        Assert.assertNotNull(graph.get(body.root()), "Body roots survive intermediate detached states");
-        Assert.assertNotNull(graph.get(body.argument()), "The root keeps its body alive");
+        Assert.assertNotNull(graph.getNode(body.root()), "Body roots survive intermediate detached states");
+        Assert.assertNotNull(graph.getNode(body.argument()), "The root keeps its body alive");
     }
 }

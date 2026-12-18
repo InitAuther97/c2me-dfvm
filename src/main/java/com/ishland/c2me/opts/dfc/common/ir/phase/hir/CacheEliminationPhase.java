@@ -38,7 +38,7 @@ public class CacheEliminationPhase implements HighTierPhase {
         final IrGraph graph = ctx.getIrGraph();
         final Int2ObjectMap<IntArrayList> rootsByGroup = new Int2ObjectOpenHashMap<>();
         for (int id = 0; id < graph.nodes().size(); id++) {
-            if (graph.get(id) != null && graph.getNode(id) instanceof KernelRootNode) {
+            if (graph.getNode(id) instanceof KernelRootNode) {
                 rootsByGroup.computeIfAbsent(groupOfRoot(graph, id), ignored -> new IntArrayList()).add(id);
             }
         }

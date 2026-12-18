@@ -1,6 +1,7 @@
 package com.ishland.c2me.opts.dfc.common.ir.node.mir.value.operator.cond;
 
 import com.ishland.c2me.opts.dfc.common.ir.GraphContext;
+import com.ishland.c2me.opts.dfc.common.ir.analysis.TypeProvider;
 import com.ishland.c2me.opts.dfc.common.ir.export.GraphBuilder;
 import com.ishland.c2me.opts.dfc.common.ir.graph.IrGraph;
 import com.ishland.c2me.opts.dfc.common.ir.node.IrNode;
@@ -25,10 +26,10 @@ public enum SelectNode implements ValueOpNode {
     }
 
     @Override
-    public IrType compute(IrGraph graph, int id, GraphContext ctx) {
-        final BooleanType condition = (BooleanType) TypeUtil.getValueType(graph, IrNode.data(graph, id, 0));
-        final IrType ifTrue = TypeUtil.getValueType(graph, IrNode.data(graph, id, 1));
-        final IrType ifFalse = TypeUtil.getValueType(graph, IrNode.data(graph, id, 2));
+    public IrType compute(IrGraph graph, int id, TypeProvider types, GraphContext ctx) {
+        final BooleanType condition = (BooleanType) TypeUtil.getValueType(types, IrNode.data(graph, id, 0));
+        final IrType ifTrue = TypeUtil.getValueType(types, IrNode.data(graph, id, 1));
+        final IrType ifFalse = TypeUtil.getValueType(types, IrNode.data(graph, id, 2));
         if (condition == BooleanType.TRUE) {
             return ifTrue;
         }
@@ -46,7 +47,7 @@ public enum SelectNode implements ValueOpNode {
             IrNode.transferDownstream(graph.getValue(), id, ifTrue, canonicalizer);
             return true;
         }
-        final BooleanType condition = (BooleanType) TypeUtil.getValueType(graph, IrNode.data(graph, id, 0));
+        final BooleanType condition = (BooleanType) TypeUtil.getValueType(canonicalizer.types(), IrNode.data(graph, id, 0));
         if (condition == BooleanType.TRUE) {
             IrNode.transferDownstream(graph.getValue(), id, ifTrue, canonicalizer);
             return true;

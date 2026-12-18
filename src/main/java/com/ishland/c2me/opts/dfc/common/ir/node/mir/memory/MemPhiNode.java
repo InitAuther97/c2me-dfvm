@@ -1,5 +1,6 @@
 package com.ishland.c2me.opts.dfc.common.ir.node.mir.memory;
 
+import com.ishland.c2me.opts.dfc.common.ir.analysis.TypeProvider;
 import com.ishland.c2me.opts.dfc.common.ir.graph.EdgeAccessor;
 import com.ishland.c2me.opts.dfc.common.ir.graph.IrGraph;
 import com.ishland.c2me.opts.dfc.common.ir.node.mir.PathSelectionNode;
@@ -18,7 +19,7 @@ public class MemPhiNode extends PathSelectionNode implements MemOpNode {
     }
 
     @Override
-    protected IrType getTypeForSelection(IrGraph graph, int input) {
-        return TypeUtil.getMemoryType(graph, input);
+    protected IrType getTypeForSelection(TypeProvider types, int input) {
+        return TypeUtil.getMemoryType(types, input);
     }
 }
