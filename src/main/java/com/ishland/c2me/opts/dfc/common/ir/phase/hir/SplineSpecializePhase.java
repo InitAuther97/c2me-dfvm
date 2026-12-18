@@ -16,6 +16,10 @@ public class SplineSpecializePhase implements HighTierPhase {
 
     @Override
     public void run() {
+        ctx.analyses().update(this::specialize);
+    }
+
+    private void specialize() {
         final IrGraph graph = ctx.getIrGraph();
         for (int id = 0; id < graph.nodes().size(); id++) {
             if (!(graph.getNode(id) instanceof SplineNode spline)) continue;

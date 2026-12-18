@@ -1,6 +1,7 @@
 package com.ishland.c2me.opts.dfc.common.ir.phase.hir;
 
 import com.ishland.c2me.opts.dfc.common.ir.GraphContext;
+import com.ishland.c2me.opts.dfc.common.ir.analysis.TypeProvider;
 import com.ishland.c2me.opts.dfc.common.ir.graph.IrGraph;
 import com.ishland.c2me.opts.dfc.common.ir.node.IrNode;
 import com.ishland.c2me.opts.dfc.common.ir.node.hir.spline.SplineNode;
@@ -21,8 +22,12 @@ public class SplineExtensionPhase implements HighTierPhase {
 
     @Override
     public void run() {
-        final IrGraph graph = ctx.getIrGraph();
         final var types = ctx.analyses().types();
+        ctx.analyses().update(() -> extend(types));
+    }
+
+    private void extend(TypeProvider types) {
+        final IrGraph graph = ctx.getIrGraph();
         final int size = graph.nodes().size();
         for (int id = 0; id < size; id++) {
             if (!(graph.getNode(id) instanceof SplineNode spline)

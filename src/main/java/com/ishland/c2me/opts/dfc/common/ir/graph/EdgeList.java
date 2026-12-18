@@ -12,12 +12,27 @@ public class EdgeList implements EdgeAccessor {
 
     private int size;
     private int modCount;
+    private IrGraph.ChangeListener tracker;
 
     private final ReferenceArrayList<IntList> outgoingEdges = new ReferenceArrayList<>();
     private final ReferenceArrayList<IntList> incomingEdges = new ReferenceArrayList<>();
 
     int modCount() {
         return modCount;
+    }
+
+    void trackTargets(IrGraph.ChangeListener tracker) {
+        this.tracker = tracker;
+    }
+
+    private void changed(int target) {
+        modCount++;
+        if (tracker != null) tracker.operandChanged(this, target);
+    }
+
+    private void bulkChanged() {
+        modCount++;
+        if (tracker != null) tracker.invalidateAll();
     }
 
     private IntList getOrCreate(ReferenceArrayList<IntList> list, int id) {
@@ -77,7 +92,7 @@ public class EdgeList implements EdgeAccessor {
 
     @Override
     public void appendEdge(int from, int to) {
-        modCount++;
+        changed(to);
         final var list1 = getOrCreate(incomingEdges, to);
         final var list2 = getOrCreate(outgoingEdges, from);
         list2.add(to);
@@ -86,7 +101,7 @@ public class EdgeList implements EdgeAccessor {
 
     @Override
     public void removeEdge(int from, int to) {
-        modCount++;
+        changed(to);
         final var list1 = getOrCreate(incomingEdges, to);
         final var list2 = getOrCreate(outgoingEdges, from);
         if (!list2.rem(to)) {
@@ -99,7 +114,7 @@ public class EdgeList implements EdgeAccessor {
 
     @Override
     public void setIncoming(int node, int index, int operand) {
-        modCount++;
+        changed(node);
         final var list1 = getOrCreate(incomingEdges, node);
         final var list2 = getOrCreate(outgoingEdges, operand);
         final int old = list1.set(index, operand);
@@ -109,7 +124,7 @@ public class EdgeList implements EdgeAccessor {
 
     @Override
     public void addEdgePair(int from, int idx, int to, int idx2) {
-        modCount++;
+        changed(to);
         final var list1 = getOrCreate(incomingEdges, to);
         final var list2 = getOrCreate(outgoingEdges, from);
         list2.add(idx, to);
@@ -118,7 +133,7 @@ public class EdgeList implements EdgeAccessor {
 
     @Override
     public void replaceEdge(int node, int originalOp, int newOp) {
-        modCount++;
+        changed(node);
         final var list1 = getOrCreate(incomingEdges, node);
         final var list2 = getOrCreate(outgoingEdges, originalOp);
         final var list3 = getOrCreate(outgoingEdges, newOp);
@@ -132,7 +147,8 @@ public class EdgeList implements EdgeAccessor {
 
     @Override
     public void insertEdgeMiddleman(int from, int to, int mid) {
-        modCount++;
+        changed(to);
+        if (tracker != null) tracker.operandChanged(this, mid);
         final var list1 = getOrCreate(outgoingEdges, from);
         final var list2 = getOrCreate(incomingEdges, to);
         final var list3 = getOrCreate(outgoingEdges, mid);
@@ -147,7 +163,7 @@ public class EdgeList implements EdgeAccessor {
 
     @Override
     public void insertEdge(int node, int index, int operand) {
-        modCount++;
+        changed(node);
         final var list1 = getOrCreate(incomingEdges, node);
         final var list2 = getOrCreate(outgoingEdges, operand);
         list1.add(index, operand);
@@ -156,7 +172,7 @@ public class EdgeList implements EdgeAccessor {
 
     @Override
     public void bulkReplaceSrc(int node, Int2IntFunction replace) {
-        modCount++;
+        changed(node);
         final var list1 = getOrCreate(incomingEdges, node);
         for (int i = 0; i < list1.size(); i++) {
             final int op = list1.getInt(i);
@@ -171,7 +187,7 @@ public class EdgeList implements EdgeAccessor {
 
     @Override
     public void copyFrom(EdgeList other) {
-        modCount++;
+        bulkChanged();
         if (!this.outgoingEdges.isEmpty() || !this.incomingEdges.isEmpty()) {
             throw new IllegalStateException("Cannot copy content into an occupied EdgeList");
         }
@@ -192,8 +208,13 @@ public class EdgeList implements EdgeAccessor {
 
     @Override
     public void compress(IntList mapping, int actualSize) {
+        if (tracker != null) tracker.invalidateAll();
+        compressGraph(mapping, actualSize);
+    }
+
+    /// IrGraph reports the complete renumbering once for all three edge lists.
+    void compressGraph(IntList mapping, int actualSize) {
         modCount++;
-        Assertions.assertTrue(actualSize > 0, "actualSize must be > 0");
         // Begin edge rewrite
         final int size = this.outgoingEdges.size();
         Assertions.assertTrue(size == mapping.size(), "Mapping size mismatch");
@@ -222,7 +243,7 @@ public class EdgeList implements EdgeAccessor {
     }
 
     public void sortOperands(int node, IntComparator comparator) {
-        modCount++;
+        changed(node);
         final var result = incomingEdges.get(node);
         if (result == IntLists.EMPTY_LIST) {
             return;
@@ -231,7 +252,7 @@ public class EdgeList implements EdgeAccessor {
     }
 
     public void resetUnsafe() {
-        modCount++;
+        bulkChanged();
         for (int i = 0; i < this.outgoingEdges.size(); i++) {
             this.outgoingEdges.get(i).clear(); // EmptyCollection does nothing when cleared
         }

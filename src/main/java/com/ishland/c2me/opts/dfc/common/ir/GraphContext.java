@@ -24,7 +24,7 @@ import java.util.BitSet;
 /// keeping constants reachable from the program start. These structural
 /// invariants are checked by {@link GraphVerifier}.
 public class GraphContext {
-    private final IrGraph graph = new IrGraph();
+    private final IrGraph graph = new IrGraph((revision, mapping) -> analyses().compressed(revision, mapping));
     private final AnalysisManager analyses;
     private final int start, end, constantPool;
     private final ReferenceList<DataType> aliasMapping = new ReferenceArrayList<>();

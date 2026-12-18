@@ -30,22 +30,61 @@ public class IrGraph {
     private final LongArrayList programs; // high: end (32bit) | begin (32bit)
 
     private int size, modCount;
+    private ChangeListener listener;
+    private final CompressionListener compressionListener;
     private int constantPool = -1;
 
+    @FunctionalInterface
+    public interface CompressionListener {
+        void compressed(int previousRevision, NodeIdMapping mapping);
+    }
+
     public IrGraph() {
+        this((_, _) -> {});
+    }
+
+    public IrGraph(CompressionListener compressionListener) {
+        this.compressionListener = Objects.requireNonNull(compressionListener);
         programs = new LongArrayList();
     }
 
     protected IrGraph(IrGraph graph) {
+        this(); // A copy has independent IDs and observers.
         this.nodes.addAll(graph.nodes);
         this.availableIds.addAll(graph.availableIds);
         this.control.copyFrom(graph.control);
         this.value.copyFrom(graph.value);
         this.memory.copyFrom(graph.memory);
-        this.programs = graph.programs.clone();
+        this.programs.addAll(graph.programs);
         this.size = graph.size;
         this.modCount = 0;
         this.constantPool = graph.constantPool;
+    }
+
+    /// Observes structural edits only for the duration of a transformation.
+    public interface ChangeListener {
+        void nodeChanged(int id, IrNode before, IrNode after);
+        void operandChanged(EdgeAccessor edges, int target);
+        void invalidateAll();
+        default void compressed(NodeIdMapping mapping) {
+            invalidateAll();
+        }
+    }
+
+    public void trackChanges(ChangeListener listener, Runnable transformation) {
+        if (this.listener != null) throw new IllegalStateException("Nested graph change tracking");
+        this.listener = Objects.requireNonNull(listener);
+        try {
+            value.trackTargets(listener);
+            memory.trackTargets(listener);
+            control.trackTargets(listener);
+            transformation.run();
+        } finally {
+            value.trackTargets(null);
+            memory.trackTargets(null);
+            control.trackTargets(null);
+            this.listener = null;
+        }
     }
 
     /// Sets the pool that every constant node consumes through a memory
@@ -53,6 +92,7 @@ public class IrGraph {
     public void setConstantPool(int constantPool) {
         this.constantPool = constantPool;
         modCount++;
+        if (listener != null) listener.invalidateAll();
     }
 
     /// Registers an executable MIR function. HIR value DAGs use kernel roots
@@ -65,6 +105,7 @@ public class IrGraph {
         final int realIdx = ~idx;
         programs.add(realIdx, LongUtil.make(begin, end));
         modCount++;
+        if (listener != null) listener.invalidateAll();
     }
 
     public int getProgramEnd(int begin) {
@@ -88,6 +129,7 @@ public class IrGraph {
 
     public int addNode(IrNode node) {
         final int id = allocate(Objects.requireNonNull(node));
+        if (listener != null) listener.nodeChanged(id, null, node);
         if (constantPool != -1 && isPooledConstant(node)) {
             memory.appendEdge(constantPool, id);
         }
@@ -127,7 +169,8 @@ public class IrGraph {
         if (!isOrphan(id)) {
             throw new IllegalStateException("Attempt to delete live node");
         }
-        nodes.set(id, null);
+        final var previous = nodes.set(id, null);
+        if (listener != null) listener.nodeChanged(id, previous, null);
         availableIds.add(id);
         this.size--;
         this.modCount++;
@@ -135,8 +178,9 @@ public class IrGraph {
 
     public void replaceNode(int id, IrNode node) {
         if (nodes.get(id) == null) throw new NoSuchElementException("Deleted node " + id);
-        this.nodes.set(id, Objects.requireNonNull(node));
+        final var previous = nodes.set(id, Objects.requireNonNull(node));
         this.modCount++;
+        if (listener != null) listener.nodeChanged(id, previous, node);
     }
 
     public EdgeAccessor getControl() {
@@ -164,30 +208,32 @@ public class IrGraph {
         return modCount + control.modCount() + value.modCount() + memory.modCount();
     }
 
-    private void compressAndCreateMapping(IntList mapping) {
-        // Every time a node is deleted, decrease delta by 1
-        // The final list is the index mapping before and after cleaning
-        int delta = 0;
-        for (int i = 0; i < nodes.size(); i++) {
-            final IrNode node = nodes.get(i);
-            if (node != null) {
-                // Put corresponding delta
-                mapping.add(i + delta);
-                nodes.set(i + delta, node);
-                continue;
+    private NodeIdMapping compactNodes() {
+        final int[] ids = new int[nodes.size()];
+        int next = 0;
+        for (int old = 0; old < ids.length; old++) {
+            final IrNode node = nodes.get(old);
+            if (node == null) {
+                ids[old] = -1;
+            } else {
+                ids[old] = next;
+                if (next != old) nodes.set(next, node);
+                next++;
             }
-            --delta;
-            mapping.add(-1); // Use invalid value
         }
-        this.availableIds.clear();
-        nodes.removeElements(this.size, nodes.size());
+        availableIds.clear();
+        nodes.removeElements(size, nodes.size());
         nodes.trim();
+        return new NodeIdMapping(ids, size);
     }
 
     public boolean isOrphan(int id) {
         return control.isOrphan(id) && memory.isOrphan(id) && value.isOrphan(id);
     }
 
+    /// Remove holes without changing the relative ID order of surviving nodes.
+    /// For live a < b, newId(a) < newId(b). Program order, basic block indices,
+    /// and operand and usage ordering are preserved. Discard old node IDs.
     public void compress() {
         final int size = this.size;
         if (size == this.nodes.size()) {
@@ -196,22 +242,18 @@ public class IrGraph {
             this.memory.purge();
             return;
         }
-        // Create an id mapping
-        final var mapping = new IntArrayList(nodes.size());
-        compressAndCreateMapping(mapping);
-        if (constantPool != -1) constantPool = mapping.getInt(constantPool);
+        final int previousRevision = modCount();
+        final NodeIdMapping mapping = compactNodes();
+        if (constantPool != -1) constantPool = mapping.map(constantPool);
         for (int i = 0; i < programs.size(); i++) {
-            final long entry = programs.getLong(i);
-            final int originalBegin = LongUtil.getLow(entry);
-            final int originalEnd = LongUtil.getHigh(entry);
-            final int newBegin = mapping.getInt(originalBegin);
-            final int newEnd = mapping.getInt(originalEnd);
-            programs.set(i, LongUtil.make(newBegin, newEnd));
+            programs.set(i, mapping.mapPair(programs.getLong(i)));
         }
-        final var immutable = IntLists.unmodifiable(mapping);
-        this.control.compress(immutable, size);
-        this.value.compress(immutable, size);
-        this.memory.compress(immutable, size);
-        this.modCount++;
+        final IntList ids = mapping.asList();
+        control.compressGraph(ids, size);
+        value.compressGraph(ids, size);
+        memory.compressGraph(ids, size);
+        modCount++;
+        if (listener != null) listener.compressed(mapping);
+        compressionListener.compressed(previousRevision, mapping);
     }
 }

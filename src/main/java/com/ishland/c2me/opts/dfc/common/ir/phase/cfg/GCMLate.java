@@ -97,7 +97,7 @@ public class GCMLate implements SchedulePhase {
         for (int i = 0; i < graph.countPrograms(); i++) {
             final var cfg = context.analyses().cfg(i, CFGAccess.Status.DOMINATOR);
             final var visitor = new ScopeBoundScheduler(context, cfg);
-            cfg.getDomTree().walk(visitor);
+            context.analyses().update(() -> cfg.getDomTree().walk(visitor));
         }
     }
 

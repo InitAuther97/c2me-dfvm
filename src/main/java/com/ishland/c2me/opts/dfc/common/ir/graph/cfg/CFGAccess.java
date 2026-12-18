@@ -3,6 +3,7 @@ package com.ishland.c2me.opts.dfc.common.ir.graph.cfg;
 import com.ishland.c2me.opts.dfc.common.ir.LongUtil;
 import com.ishland.c2me.opts.dfc.common.ir.graph.EdgeAccessor;
 import com.ishland.c2me.opts.dfc.common.ir.graph.IrGraph;
+import com.ishland.c2me.opts.dfc.common.ir.graph.NodeIdMapping;
 import com.ishland.c2me.opts.dfc.common.ir.graph.PostOrderCollector;
 import com.ishland.c2me.opts.dfc.common.util.ArrayUtil;
 import com.ishland.c2me.opts.dfc.common.util.BitSetIterator;
@@ -26,6 +27,35 @@ public sealed interface CFGAccess {
     ThreadLocal<Workspace> WORKSPACE_CACHE = ThreadLocal.withInitial(Workspace::new);
 
     boolean isAtLeast(Status<?> status);
+
+    /// Blocks are sorted by begin ID. Stable compression preserves their
+    /// indices, so only the program and block endpoints need new node IDs.
+    default CFGAccess remap(NodeIdMapping mapping) {
+        final var previous = (BasicBlock) this;
+        final int begin = mapping.map(previous.begin);
+        final int end = mapping.map(previous.end);
+        final int endBlock = previous.endBlock;
+        long[] blocks = previous.basicBlocks;
+        for (int i = 0; i < blocks.length; i++) {
+            final long mapped = mapping.mapPair(blocks[i]);
+            if (mapped == blocks[i]) continue;
+            if (blocks == previous.basicBlocks) blocks = blocks.clone();
+            blocks[i] = mapped;
+        }
+        if (blocks == previous.basicBlocks && begin == previous.begin && end == previous.end) return this;
+        return switch (previous) {
+            case LoopNest n -> new LoopNest(begin, end, endBlock, blocks, n.mergeBlocks, n.splitBlocks,
+                    n.cfg, n.dom, n.pdom, n.loopHeaders, n.loops, n.blockToLoop, n.parentAndDepth);
+            case LoopBody b -> new LoopBody(begin, end, endBlock, blocks, b.mergeBlocks, b.splitBlocks,
+                    b.cfg, b.dom, b.pdom, b.loopHeaders, b.loops);
+            case LoopHeader h -> new LoopHeader(begin, end, endBlock, blocks, h.mergeBlocks, h.splitBlocks,
+                    h.cfg, h.dom, h.pdom, h.loopHeaders);
+            case Dominator d -> new Dominator(begin, end, endBlock, blocks, d.mergeBlocks, d.splitBlocks,
+                    d.cfg, d.dom, d.pdom);
+            case FlowGraph f -> new FlowGraph(begin, end, endBlock, blocks, f.mergeBlocks, f.splitBlocks, f.cfg);
+            default -> new BasicBlock(begin, end, endBlock, blocks);
+        };
+    }
 
     record Workspace(IntArrayList po, BitSet visited, Stack<IntArrayList> stack) {
         Workspace() {
@@ -140,6 +170,8 @@ public sealed interface CFGAccess {
                 // Establish loop nesting relation
                 // We sort the loops by size; for every loop, the first containing loop
                 // going forward is the exact parent we wanted
+                // A published LoopBody keeps header order for binary search.
+                if (initial instanceof LoopBody) loops = loops.clone();
                 Arrays.sort(loops, BY_SIZE);
                 parentAndDepth = new long[loops.length];
                 Arrays.fill(parentAndDepth, Integer.toUnsignedLong(-1));

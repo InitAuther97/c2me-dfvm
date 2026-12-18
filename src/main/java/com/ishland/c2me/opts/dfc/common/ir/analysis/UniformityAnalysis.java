@@ -1,6 +1,8 @@
 package com.ishland.c2me.opts.dfc.common.ir.analysis;
 
+import com.ishland.c2me.opts.dfc.common.ir.GraphContext;
 import com.ishland.c2me.opts.dfc.common.ir.graph.IrGraph;
+import com.ishland.c2me.opts.dfc.common.ir.graph.NodeIdMapping;
 import com.ishland.c2me.opts.dfc.common.ir.node.IrNode;
 import com.ishland.c2me.opts.dfc.common.ir.node.hir.kernel.FindFirstNode;
 import com.ishland.c2me.opts.dfc.common.ir.node.hir.kernel.ISTable;
@@ -12,13 +14,16 @@ import com.ishland.c2me.opts.dfc.common.ir.node.hir.kernel.KernelNode;
 import com.ishland.c2me.opts.dfc.common.ir.node.hir.kernel.KernelRootNode;
 import it.unimi.dsi.fastutil.ints.IntArrayList;
 import it.unimi.dsi.fastutil.ints.IntList;
+import org.jetbrains.annotations.Nullable;
 
+import java.util.Arrays;
 import java.util.BitSet;
+import java.util.Objects;
 import java.util.function.IntUnaryOperator;
 
 /// Tracks which work-item arguments can affect each HIR value within its kernel.
-/// Rebuild this snapshot after changing dependencies, signatures, or node IDs.
-public final class UniformityAnalysis {
+/// Each snapshot describes one revision of the HIR graph.
+public final class UniformityAnalysis implements Analysis<UniformityAnalysis> {
 
     public static final int AXIS_X = 1;
     public static final int AXIS_Y = 2;
@@ -34,6 +39,73 @@ public final class UniformityAnalysis {
     /// Builds the analysis for a HIR graph with body roots and argument ownership wired.
     public static UniformityAnalysis build(IrGraph graph) {
         return new Builder(graph).build();
+    }
+
+    @Override
+    public UniformityAnalysis remap(NodeIdMapping mapping) {
+        // Bits identify formal parameter slots. Only the array index is a node ID.
+        final var compact = mapping.remap(varyingSlots, BitSet[]::new);
+        return compact == varyingSlots ? this : new UniformityAnalysis(compact);
+    }
+
+    @Override
+    public boolean invalidatedBy(AnalysisChanges changes) {
+        return changes.kernelLayoutChanged() || changes.controlFlowChanged();
+    }
+
+    /// Recompute ordinary expressions from their current inputs so removing
+    /// an edge can also remove a dependency. Call summaries are temporary
+    /// builder state, so defer to a fresh build if a change crosses a call.
+    @Override
+    public @Nullable UniformityAnalysis update(GraphContext context, AnalysisChanges changes) {
+        if (changes.nextDirtyNode(0) < 0) return this;
+        final IrGraph graph = context.getIrGraph();
+        final int size = graph.nodes().size();
+        BitSet[] slots = size == varyingSlots.length ? varyingSlots : Arrays.copyOf(varyingSlots, size);
+        final BitSet pending = changes.copyDirtyNodes();
+        while (!pending.isEmpty()) {
+            for (int id = pending.nextSetBit(0); id >= 0; id = pending.nextSetBit(id + 1)) {
+                pending.clear(id);
+                final IrNode node = graph.getNode(id);
+                if (node instanceof KernelArgumentNode || Builder.isSummary(node) || isCall(node)) return null;
+                BitSet next = null;
+                if (node != null) {
+                    for (int input : graph.getValue().getOperands(id)) next = union(next, slots[input]);
+                    for (int input : graph.getMemory().getOperands(id)) next = union(next, slots[input]);
+                }
+                if (Objects.equals(slots[id], next)) continue;
+                if (node instanceof KernelRootNode) {
+                    final int owner = IrNode.memory(graph, id, 0);
+                    for (int usage : graph.getMemory().getUsages(owner)) {
+                        if (isCall(graph.getNode(usage)) || graph.getNode(usage) instanceof ISTable) return null;
+                    }
+                }
+                if (slots == varyingSlots) slots = varyingSlots.clone();
+                slots[id] = next;
+                if (node == null) continue;
+                for (int usage : graph.getValue().getUsages(id)) pending.set(usage);
+                for (int usage : graph.getMemory().getUsages(id)) pending.set(usage);
+            }
+        }
+        return slots == varyingSlots ? this : new UniformityAnalysis(slots);
+    }
+
+    private static boolean isCall(IrNode node) {
+        return node instanceof KernelInvokeNode || node instanceof InterpolatedNode
+                || node instanceof IntervalSelectNode || node instanceof FindFirstNode;
+    }
+
+    /// Share immutable sets along chains. Return the original reference when
+    /// the incoming set contributes no additional slots.
+    private static BitSet union(BitSet result, BitSet incoming) {
+        if (incoming == null || incoming == result) return result;
+        if (result == null) return incoming;
+        int slot = incoming.nextSetBit(0);
+        while (slot >= 0 && result.get(slot)) slot = incoming.nextSetBit(slot + 1);
+        if (slot < 0) return result;
+        final BitSet union = (BitSet) result.clone();
+        union.or(incoming);
+        return union;
     }
 
     /// Uniform within the launch, including arguments in the uniform prefix.
@@ -117,21 +189,9 @@ public final class UniformityAnalysis {
         }
 
         private void merge(int target, int source) {
-            final BitSet incoming = slots[source];
-            final BitSet result = slots[target];
-            if (incoming == null || incoming == result) return;
-            // Share immutable sets along chains. Allocate only when combining
-            // previously independent arguments.
-            if (result == null) {
-                slots[target] = incoming;
-            } else {
-                int slot = incoming.nextSetBit(0);
-                while (slot >= 0 && result.get(slot)) slot = incoming.nextSetBit(slot + 1);
-                if (slot < 0) return;
-                final BitSet union = (BitSet) result.clone();
-                union.or(incoming);
-                slots[target] = union;
-            }
+            final BitSet result = union(slots[target], slots[source]);
+            if (result == slots[target]) return;
+            slots[target] = result;
             pending.add(target);
         }
 
@@ -143,8 +203,7 @@ public final class UniformityAnalysis {
             final boolean summary = isSummary(graph.getNode(id));
             for (int usage : usages) {
                 final IrNode node = graph.getNode(usage);
-                if (node instanceof KernelInvokeNode || node instanceof InterpolatedNode
-                        || node instanceof IntervalSelectNode || node instanceof FindFirstNode) {
+                if (isCall(node)) {
                     bindCall(usage, node);
                 } else if (!summary || node instanceof ISTable) {
                     // Union branch summaries in the table. Ignore ownership edges

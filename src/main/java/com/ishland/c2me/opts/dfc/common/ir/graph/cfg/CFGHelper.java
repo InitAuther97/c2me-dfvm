@@ -150,13 +150,16 @@ public class CFGHelper {
     }
 
     static void buildLoopNest(CFGLoop[] loops, long[] parentAndDepth) {
-        outer:
         for (int i = 0; i < loops.length; i++) {
             final int header = loops[i].header();
-            int parent = i;
-            while (!loops[++parent].blocks().get(header))
-                if (parent == loops.length - 1) continue outer;
-            parentAndDepth[i] = parent;
+            // The first enclosing loop in size order is the immediate parent.
+            // Outermost loops retain the initial -1 parent.
+            for (int parent = i + 1; parent < loops.length; parent++) {
+                if (loops[parent].blocks().get(header)) {
+                    parentAndDepth[i] = parent;
+                    break;
+                }
+            }
         }
     }
 
