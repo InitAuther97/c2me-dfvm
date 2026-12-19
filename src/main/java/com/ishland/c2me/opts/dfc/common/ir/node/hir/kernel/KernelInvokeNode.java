@@ -10,15 +10,17 @@ import com.ishland.c2me.opts.dfc.common.ir.phase.scalar.Canonicalizer;
 import com.ishland.c2me.opts.dfc.common.ir.type.FormalType;
 import com.ishland.c2me.opts.dfc.common.ir.type.IrType;
 
-/// Invokes the {@link KernelNode} at association operand 0 using the ordered value
-/// operands as arguments. Value operand 0 is a {@link PackedVolumeNode}.
+/// Requests one result from the {@link KernelNode} at association operand 0.
+/// Value operand 0 is a {@link PackedVolumeNode}. The remaining operands
+/// identify the work item and other arguments. Compatible requests share
+/// a single producer fill in the execution plan.
 public enum KernelInvokeNode implements HIRNode {
 
     INVOKE;
 
     @Override
     public void lowerToMid(IrGraph graph, int id, Canonicalizer canonicalizer) {
-        // TODO: lower volume invocations and batch compatible work items into fills.
+        // TODO: emit an indexed load from the scheduled producer's result buffer.
     }
 
     @Override

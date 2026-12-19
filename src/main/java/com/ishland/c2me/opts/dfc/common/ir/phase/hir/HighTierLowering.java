@@ -7,7 +7,8 @@ import com.ishland.c2me.opts.dfc.common.ir.phase.HighTierPhase;
 import com.ishland.c2me.opts.dfc.common.ir.phase.PhaseStage;
 import com.ishland.c2me.opts.dfc.common.ir.phase.scalar.RunCanonicalizerPhase;
 
-/// The HIR-to-MIR boundary. HIR expansions must finish before this phase.
+/// The HIR-to-MIR boundary. Planned fills supply the buffers for invocation
+/// and interpolation loads once execution planning is implemented.
 /// A successful run leaves only a valid MIR graph.
 public class HighTierLowering extends RunCanonicalizerPhase implements HighTierPhase {
     private final GraphContext ctx;

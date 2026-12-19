@@ -3,23 +3,16 @@ package com.ishland.c2me.opts.dfc.common.ir.phase.hir;
 import com.ishland.c2me.opts.dfc.common.ir.GraphContext;
 import com.ishland.c2me.opts.dfc.common.ir.phase.HighTierPhase;
 
-/// This phase transforms nodes with complex sampling logic (Interpolated, FindTopSurface, etc.)
-/// and converts them into nested loop structure, reducing overall memory overhead.
-/// This phase currently splits interpolator behind interpolator into multiple DFs and
-/// cache it if necessary. This replaces a general way to fuse interpolator loops as it's hard to
-/// reason and code.
+/// Plan one producer fill per compatible launch and bind each consumer to
+/// its result buffer. Keep interpolation compact until MIR construction.
 public class ScheduleControlPhase implements HighTierPhase {
 
-    private final GraphContext ctx;
-
-    public ScheduleControlPhase(GraphContext ctx) {
-        this.ctx = ctx;
+    public ScheduleControlPhase(GraphContext ignored) {
     }
 
     @Override
     public void run() {
-        final var graph = ctx.getIrGraph();
+        // TODO: group compatible requests, order fills and assign buffer views.
+        // An interpolation needs one producer and eight reads per output point.
     }
-
-
 }

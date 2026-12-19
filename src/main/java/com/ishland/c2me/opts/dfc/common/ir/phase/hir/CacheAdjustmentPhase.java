@@ -67,7 +67,7 @@ public class CacheAdjustmentPhase implements HighTierPhase {
             if (node instanceof CacheNode) continue;
             cost += switch (node) {
                 case KernelInvokeNode ignored -> LOAD_COST;
-                case InterpolatedNode interpolated -> 8 * LOAD_COST + interpolated.getCost();
+                case InterpolatedNode interpolated -> InterpolatedNode.CORNER_COUNT * LOAD_COST + interpolated.getCost();
                 case FindFirstNode ignored -> SEARCH_COST;
                 default -> node.getCost();
             };

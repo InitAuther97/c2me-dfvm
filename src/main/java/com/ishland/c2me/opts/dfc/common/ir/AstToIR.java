@@ -97,10 +97,10 @@ import java.util.Objects;
 /// Lowers vanilla {@link DensityFunction} trees into a shared HIR graph.
 ///
 /// Value types map to ordinary IR operations. A {@link KernelInvokeNode}
-/// samples the callee at an explicit work item supplied by the caller.
+/// identifies a work item in the callee's result volume.
 /// A slice is a single invocation with one substituted
 /// coordinate. An {@link InterpolatedNode} keeps the input kernel and cell
-/// geometry together until the HIR interpolation expansion pass.
+/// geometry together so scheduling can bind every corner to one child fill.
 ///
 /// An {@link IntervalSelectNode} stores the thresholds and supplies the
 /// same launch and coordinate operands to each associated branch kernel.

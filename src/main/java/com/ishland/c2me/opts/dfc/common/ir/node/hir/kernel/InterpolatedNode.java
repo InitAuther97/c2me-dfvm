@@ -13,8 +13,11 @@ import com.ishland.c2me.opts.dfc.common.ir.type.mir.FloatType;
 
 /// Interpolates the f32 kernel at association operand 0. Value operands are
 /// [packed child volume, block X, block Y, block Z]. The block position is
-/// absolute. Corner invocations take offsets relative to the child origin.
+/// absolute. Keep one call site through scheduling. All eight corners
+/// read the same child fill at offsets relative to its origin.
 public record InterpolatedNode(int cellSizeXz, int cellSizeY) implements HIRNode {
+
+    public static final int CORNER_COUNT = 8;
 
     public InterpolatedNode {
         if (cellSizeXz <= 0 || cellSizeY <= 0) {
@@ -36,7 +39,8 @@ public record InterpolatedNode(int cellSizeXz, int cellSizeY) implements HIRNode
 
     @Override
     public void lowerToMid(IrGraph graph, int id, Canonicalizer canonicalizer) {
-        throw new IllegalStateException("InterpolatedNode " + id + " must be expanded by InterpolationExpansionPhase before MIR lowering");
+        // TODO: use the planned child buffer and layout to emit corner loads and fill arithmetic.
+        throw new IllegalStateException("InterpolatedNode " + id + " requires a scheduled child result buffer");
     }
 
     @Override
@@ -60,6 +64,7 @@ public record InterpolatedNode(int cellSizeXz, int cellSizeY) implements HIRNode
 
     @Override
     public int getCost() {
-        return 7 * LerpNode.LERP.getCost();
+        // Arithmetic estimate only. The consumer pays for corner loads separately.
+        return (CORNER_COUNT - 1) * LerpNode.LERP.getCost();
     }
 }
