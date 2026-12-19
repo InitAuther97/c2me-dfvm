@@ -54,6 +54,12 @@ abstract class ContextWorklist<K, R> {
     }
 
     final Map<K, R> solve(Iterable<K> entries) {
+        run(entries);
+        return Map.copyOf(completed);
+    }
+
+    /// Run to completion without exporting the intermediate summaries.
+    final void run(Iterable<K> entries) {
         for (K entry : entries) request(entry, _ -> {});
         while (!ready.isEmpty()) {
             final Task task = ready.removeFirst();
@@ -65,6 +71,5 @@ abstract class ContextWorklist<K, R> {
             for (Consumer<R> receive : task.waiting) receive.accept(result);
         }
         if (!active.isEmpty()) throw new IllegalStateException("Unresolved context dependencies");
-        return Map.copyOf(completed);
     }
 }

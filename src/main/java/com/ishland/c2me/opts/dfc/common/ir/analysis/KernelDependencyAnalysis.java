@@ -171,7 +171,10 @@ public final class KernelDependencyAnalysis implements Analysis<KernelDependency
     }
 
     public static KernelDependencyAnalysis build(GraphContext context) {
-        final IrGraph graph = context.getIrGraph();
+        return build(context.getIrGraph());
+    }
+
+    static KernelDependencyAnalysis build(IrGraph graph) {
         if (graph.countPrograms() != 0) throw new IllegalArgumentException("Kernel analysis requires HIR");
         final var kernels = new Int2ObjectOpenHashMap<Kernel>();
         final var descriptors = new IntArrayList();

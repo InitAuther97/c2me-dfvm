@@ -134,7 +134,11 @@ public final class AnalysisManager {
     }
 
     public UniformityAnalysis uniformity() {
-        return getOrCompute(UniformityAnalysis.class, ctx -> UniformityAnalysis.build(ctx.getIrGraph()));
+        return getOrCompute(UniformityAnalysis.class, UniformityAnalysis::build);
+    }
+
+    public InterproceduralUniformityAnalysis interproceduralUniformity() {
+        return getOrCompute(InterproceduralUniformityAnalysis.class, InterproceduralUniformityAnalysis::build);
     }
 
     public KernelDependencyAnalysis kernelDependencies() {

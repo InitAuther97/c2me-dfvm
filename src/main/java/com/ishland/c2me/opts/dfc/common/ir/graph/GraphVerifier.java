@@ -246,6 +246,10 @@ public final class GraphVerifier {
             }
         }
         verifyHirDag(graph);
+        // The call index used by uniformity assumes valid argument ownership.
+        for (int root : links.getUsages(start)) {
+            verifyKernelBody(graph, root, KernelRootNode.descriptor(graph, root));
+        }
         final UniformityAnalysis uniformity = ctx.analyses().uniformity();
         for (int id = 0; id < graph.nodes().size(); id++) {
             if (graph.getNode(id) == null) continue;
@@ -261,9 +265,6 @@ public final class GraphVerifier {
             } else if (node == PackedVolumeNode.PACK) {
                 check(uniformity.isUniform(id), "PackedVolumeNode %d must consume only uniform values", id);
             }
-        }
-        for (int root : links.getUsages(start)) {
-            verifyKernelBody(graph, root, KernelRootNode.descriptor(graph, root));
         }
     }
 
