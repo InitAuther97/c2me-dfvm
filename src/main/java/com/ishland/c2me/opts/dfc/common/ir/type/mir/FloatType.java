@@ -62,7 +62,8 @@ public class FloatType extends NumericType {
 
     @Override
     protected int hash() {
-        return Float.hashCode(this.min) * 31 + Float.hashCode(this.max);
+        // Range equality treats the two signs of zero as equal.
+        return Float.hashCode(min == 0.0F ? 0.0F : min) * 31 + Float.hashCode(max == 0.0F ? 0.0F : max);
     }
 
     @Override

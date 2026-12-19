@@ -137,6 +137,14 @@ public final class AnalysisManager {
         return getOrCompute(UniformityAnalysis.class, ctx -> UniformityAnalysis.build(ctx.getIrGraph()));
     }
 
+    public KernelDependencyAnalysis kernelDependencies() {
+        return getOrCompute(KernelDependencyAnalysis.class, KernelDependencyAnalysis::build);
+    }
+
+    public InterproceduralTypeAnalysis interproceduralTypes() {
+        return getOrCompute(InterproceduralTypeAnalysis.class, InterproceduralTypeAnalysis::build);
+    }
+
     public <T extends CFGAccess> T cfg(int programIndex, CFGAccess.Status<T> status) {
         return getOrCompute(CFGAnalysis.class, CFGAnalysis::new).get(graph, programIndex, status);
     }

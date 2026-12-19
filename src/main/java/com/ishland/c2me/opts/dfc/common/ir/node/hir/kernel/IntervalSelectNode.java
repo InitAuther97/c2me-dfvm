@@ -9,7 +9,6 @@ import com.ishland.c2me.opts.dfc.common.ir.node.hir.HIRNode;
 import com.ishland.c2me.opts.dfc.common.ir.phase.scalar.Canonicalizer;
 import com.ishland.c2me.opts.dfc.common.ir.type.IrType;
 import com.ishland.c2me.opts.dfc.common.ir.type.mir.FloatType;
-import com.ishland.c2me.opts.dfc.common.ir.type.util.TypeUtil;
 import it.unimi.dsi.fastutil.floats.FloatImmutableList;
 import it.unimi.dsi.fastutil.floats.FloatList;
 
@@ -45,8 +44,9 @@ public record IntervalSelectNode(FloatList thresholds) implements HIRNode {
     @Override
     public IrType compute(IrGraph graph, int id, TypeProvider types, GraphContext ctx) {
         IrType result = FloatType.TOP;
-        for (int branch : graph.getAssociation().getOperands(id)) {
-            final IrType branchType = TypeUtil.getValueType(types, branch);
+        final int count = graph.getAssociation().getOperands(id).size();
+        for (int slot = 0; slot < count; slot++) {
+            final IrType branchType = types.callResult(graph, id, slot);
             if (!branchType.isDetermined()) return FloatType.TOP;
             result = result.meet(branchType);
         }

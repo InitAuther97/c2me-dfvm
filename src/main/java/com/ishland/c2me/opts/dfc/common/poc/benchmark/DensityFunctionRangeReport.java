@@ -5,7 +5,6 @@ import com.ishland.c2me.opts.dfc.common.ir.node.hir.kernel.KernelRootNode;
 import com.ishland.c2me.opts.dfc.common.ir.phase.hir.HIRCanonicalizationPhase;
 import com.ishland.c2me.opts.dfc.common.ir.type.IrType;
 import com.ishland.c2me.opts.dfc.common.ir.type.mir.FloatType;
-import com.ishland.c2me.opts.dfc.common.ir.type.util.TypeUtil;
 import net.minecraft.registry.RegistryKeys;
 import net.minecraft.server.world.ServerWorld;
 import net.minecraft.util.Identifier;
@@ -67,7 +66,8 @@ final class DensityFunctionRangeReport {
 
         for (int root : graph.getAssociation().getUsages(context.getProgramStart())) {
             if (graph.getNode(root) instanceof KernelRootNode) {
-                return TypeUtil.getValueType(context.analyses().types(), root);
+                final int entry = KernelRootNode.descriptor(graph, root);
+                return context.analyses().interproceduralTypes().entry(entry).returnType();
             }
         }
         throw new IllegalStateException("Missing root kernel for density function");

@@ -62,7 +62,8 @@ public class DoubleType extends NumericType {
 
     @Override
     protected int hash() {
-        return Double.hashCode(this.min) * 31 + Double.hashCode(this.max);
+        // Range equality treats the two signs of zero as equal.
+        return Double.hashCode(min == 0.0 ? 0.0 : min) * 31 + Double.hashCode(max == 0.0 ? 0.0 : max);
     }
 
     @Override

@@ -1,15 +1,12 @@
 package com.ishland.c2me.opts.dfc.common.ir.analysis;
 
 import com.ishland.c2me.opts.dfc.common.ir.GraphContext;
+import com.ishland.c2me.opts.dfc.common.ir.analysis.KernelDependencyAnalysis.CallSite;
 import com.ishland.c2me.opts.dfc.common.ir.graph.AssociationKind;
 import com.ishland.c2me.opts.dfc.common.ir.graph.IrGraph;
 import com.ishland.c2me.opts.dfc.common.ir.graph.NodeIdMapping;
 import com.ishland.c2me.opts.dfc.common.ir.node.IrNode;
-import com.ishland.c2me.opts.dfc.common.ir.node.hir.kernel.FindFirstNode;
-import com.ishland.c2me.opts.dfc.common.ir.node.hir.kernel.InterpolatedNode;
-import com.ishland.c2me.opts.dfc.common.ir.node.hir.kernel.IntervalSelectNode;
 import com.ishland.c2me.opts.dfc.common.ir.node.hir.kernel.KernelArgumentNode;
-import com.ishland.c2me.opts.dfc.common.ir.node.hir.kernel.KernelInvokeNode;
 import com.ishland.c2me.opts.dfc.common.ir.node.hir.kernel.KernelNode;
 import com.ishland.c2me.opts.dfc.common.ir.node.hir.kernel.KernelRootNode;
 import it.unimi.dsi.fastutil.ints.IntArrayList;
@@ -67,7 +64,7 @@ public final class UniformityAnalysis implements Analysis<UniformityAnalysis> {
             for (int id = pending.nextSetBit(0); id >= 0; id = pending.nextSetBit(id + 1)) {
                 pending.clear(id);
                 final IrNode node = graph.getNode(id);
-                if (node instanceof KernelArgumentNode || node instanceof KernelNode || isCall(node)) return null;
+                if (node instanceof KernelArgumentNode || node instanceof KernelNode || CallSite.isCall(node)) return null;
                 BitSet next = null;
                 if (node != null) {
                     for (int input : graph.getValue().getOperands(id)) next = union(next, slots[input]);
@@ -86,11 +83,6 @@ public final class UniformityAnalysis implements Analysis<UniformityAnalysis> {
             }
         }
         return slots == varyingSlots ? this : new UniformityAnalysis(slots);
-    }
-
-    private static boolean isCall(IrNode node) {
-        return node instanceof KernelInvokeNode || node instanceof InterpolatedNode
-                || node instanceof IntervalSelectNode || node instanceof FindFirstNode;
     }
 
     /// Share immutable sets along chains. Return the original reference when
@@ -165,7 +157,7 @@ public final class UniformityAnalysis implements Analysis<UniformityAnalysis> {
                 final int id = pending.popInt();
                 for (int usage : graph.getValue().getUsages(id)) {
                     final IrNode node = graph.getNode(usage);
-                    if (isCall(node)) {
+                    if (CallSite.isCall(node)) {
                         // An actual argument changed. All branches share the same bindings.
                         for (int target : graph.getAssociation().getOperands(usage)) {
                             bindCall(usage, node, slots[target]);
@@ -207,22 +199,9 @@ public final class UniformityAnalysis implements Analysis<UniformityAnalysis> {
         private void bindCall(int id, IrNode node, @Nullable BitSet used) {
             final IntList args = graph.getValue().getOperands(id);
             for (int i = 0; i < args.size(); i++) {
-                final int slot = parameterSlot(node, i);
+                final int slot = CallSite.parameterSlot(node, i);
                 if (slot < 0 || (used != null && used.get(slot))) merge(id, args.getInt(i));
             }
-        }
-
-        /// A negative slot means the operation itself consumes the argument,
-        /// regardless of which parameters the callee uses.
-        private static int parameterSlot(IrNode node, int operand) {
-            if (node instanceof IntervalSelectNode) return operand - 1; // Selector precedes the arguments.
-            if (node instanceof FindFirstNode search) {
-                if (operand < FindFirstNode.FIRST_OFFSET_SLOT) return -1; // Volume, step and bounds.
-                // Skip the predicate's volume and its locally supplied scan coordinate.
-                final int offset = operand - FindFirstNode.FIRST_OFFSET_SLOT;
-                return offset < search.ordinal() ? offset + 1 : offset + 2;
-            }
-            return operand;
         }
     }
 }

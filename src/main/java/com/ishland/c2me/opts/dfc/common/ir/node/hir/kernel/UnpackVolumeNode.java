@@ -29,6 +29,6 @@ public enum UnpackVolumeNode implements MarkerHIRNode {
             final IrType type = TypeUtil.getValueType(types, IrNode.data(graph, volume, ordinal()));
             if (type instanceof IntegerType) return type;
         }
-        return IntegerType.BOT;
+        return types.volumeComponent(ordinal());
     }
 }

@@ -9,7 +9,6 @@ import com.ishland.c2me.opts.dfc.common.ir.node.hir.HIRNode;
 import com.ishland.c2me.opts.dfc.common.ir.phase.scalar.Canonicalizer;
 import com.ishland.c2me.opts.dfc.common.ir.type.FormalType;
 import com.ishland.c2me.opts.dfc.common.ir.type.IrType;
-import com.ishland.c2me.opts.dfc.common.ir.type.util.TypeUtil;
 
 /// Invokes the {@link KernelNode} at association operand 0 using the ordered value
 /// operands as arguments. Value operand 0 is a {@link PackedVolumeNode}.
@@ -29,13 +28,7 @@ public enum KernelInvokeNode implements HIRNode {
 
     @Override
     public IrType compute(IrGraph graph, int id, TypeProvider types, GraphContext ctx) {
-        final int callee = IrNode.association(graph, id, 0);
-        final var descriptor = (KernelNode) graph.getNode(callee);
-        if (descriptor.foreign() != null) {
-            final var arguments = graph.getValue().getOperands(id);
-            return descriptor.foreign().computeType(slot -> TypeUtil.getValueType(types, arguments.getInt(slot)));
-        }
-        return TypeUtil.getValueType(types, callee);
+        return types.callResult(graph, id, 0);
     }
 
     @Override
