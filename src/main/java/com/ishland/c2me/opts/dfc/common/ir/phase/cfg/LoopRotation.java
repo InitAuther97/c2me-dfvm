@@ -125,12 +125,23 @@ public class LoopRotation extends MIRCanonicalizationPhase implements SchedulePh
         keys.add(edges.getOperands(Math.abs(phi)).getInt(0));
     }
 
+    /// Local copies keep their original structural bindings. addNode already
+    /// installs the pool association on constants.
+    private static int duplicateValue(IrGraph graph, int original) {
+        final int copy = graph.addNode(graph.getNode(original));
+        final var links = graph.getAssociation();
+        final var operands = links.getOperands(original);
+        for (int i = links.getOperands(copy).size(); i < operands.size(); i++) {
+            links.appendEdge(operands.getInt(i), copy);
+        }
+        return copy;
+    }
+
     private static void translateAndRegister(IrGraph graph, IntArrayList keys, ReferenceArrayList<IntArrayList> values, int node, int ctrl) {
         final int idx = keys.indexOf(node);
         Assertions.assertTrue(idx < 0, "Operand is already there when translated");
         keys.add(node);
-        final var oldNode = graph.getNode(node);
-        final int newNode = graph.addNode(oldNode);
+        final int newNode = duplicateValue(graph, node);
         keys.add(newNode);
         graph.getControl().appendEdge(ctrl, newNode);
         final var mOps = graph.getMemory().getOperands(node);
@@ -443,7 +454,7 @@ public class LoopRotation extends MIRCanonicalizationPhase implements SchedulePh
             }
             // It is OK to allocate with instances already in the graph: nodes
             // are value based and immutable, and GVN deduplicates them later
-            final int dup = graph.addNode(node);
+            final int dup = duplicateValue(graph, v);
             created.add(dup);
             memo.put(v, dup);
             control.appendEdge(dest, dup);

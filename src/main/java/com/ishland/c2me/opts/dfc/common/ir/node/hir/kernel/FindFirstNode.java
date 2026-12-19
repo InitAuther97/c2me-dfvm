@@ -12,7 +12,7 @@ import com.ishland.c2me.opts.dfc.common.ir.type.mir.IntegerType;
 import com.ishland.c2me.opts.dfc.common.ir.type.util.TypeUtil;
 
 /// Finds the first coordinate in a strided scan for which the predicate kernel
-/// at memory operand 0 returns true.
+/// at association operand 0 returns true.
 ///
 /// Value operands are `[volume, step, cBottom, cTop, aOffset, bOffset, captures...]`.
 /// The uniform packed volume describes the two axes orthogonal to the scan

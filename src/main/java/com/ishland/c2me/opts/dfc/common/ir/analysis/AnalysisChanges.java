@@ -71,7 +71,9 @@ public final class AnalysisChanges implements IrGraph.ChangeListener {
             // type. Phis and proxies can depend on their control anchor.
             else if (!(node instanceof PathSelectionNode || node instanceof ProxyNode)) return;
         }
-        if (edges == graph.getMemory() && node instanceof KernelRootNode) kernelLayout = true;
+        if (edges == graph.getAssociation() && (node instanceof KernelNode || node instanceof KernelRootNode)) {
+            kernelLayout = true;
+        }
         dirty.set(target);
     }
 

@@ -7,8 +7,6 @@ import com.ishland.c2me.opts.dfc.common.ir.node.hir.CacheNode;
 import com.ishland.c2me.opts.dfc.common.ir.node.hir.kernel.FindFirstNode;
 import com.ishland.c2me.opts.dfc.common.ir.node.hir.kernel.InterpolatedNode;
 import com.ishland.c2me.opts.dfc.common.ir.node.hir.kernel.KernelInvokeNode;
-import com.ishland.c2me.opts.dfc.common.ir.node.hir.kernel.KernelNode;
-import com.ishland.c2me.opts.dfc.common.ir.node.mir.cfg.ConstantPoolNode;
 import com.ishland.c2me.opts.dfc.common.ir.node.mir.memory.LoadNode;
 import com.ishland.c2me.opts.dfc.common.ir.phase.HighTierPhase;
 import it.unimi.dsi.fastutil.ints.IntArrayList;
@@ -66,7 +64,7 @@ public class CacheAdjustmentPhase implements HighTierPhase {
             if (visited.get(id)) continue;
             visited.set(id);
             final IrNode node = graph.getNode(id);
-            if (node instanceof CacheNode || node instanceof KernelNode || node instanceof ConstantPoolNode) continue;
+            if (node instanceof CacheNode) continue;
             cost += switch (node) {
                 case KernelInvokeNode ignored -> LOAD_COST;
                 case InterpolatedNode interpolated -> 8 * LOAD_COST + interpolated.getCost();
@@ -75,7 +73,6 @@ public class CacheAdjustmentPhase implements HighTierPhase {
             };
             if (cost > LOAD_COST) return cost;
             stack.addAll(graph.getValue().getOperands(id));
-            stack.addAll(graph.getMemory().getOperands(id));
         }
         return cost;
     }

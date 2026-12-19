@@ -1,7 +1,6 @@
 package com.ishland.c2me.opts.dfc.common.poc.benchmark;
 
 import com.ishland.c2me.opts.dfc.common.ir.AstToIR;
-import com.ishland.c2me.opts.dfc.common.ir.node.IrNode;
 import com.ishland.c2me.opts.dfc.common.ir.node.hir.kernel.KernelRootNode;
 import com.ishland.c2me.opts.dfc.common.ir.phase.hir.HIRCanonicalizationPhase;
 import com.ishland.c2me.opts.dfc.common.ir.type.IrType;
@@ -66,9 +65,9 @@ final class DensityFunctionRangeReport {
 
         new HIRCanonicalizationPhase(context).run();
 
-        for (int root : graph.getControl().getUsages(context.getProgramStart())) {
+        for (int root : graph.getAssociation().getUsages(context.getProgramStart())) {
             if (graph.getNode(root) instanceof KernelRootNode) {
-                return TypeUtil.getValueType(context.analyses().types(), IrNode.memory(graph, root, 0));
+                return TypeUtil.getValueType(context.analyses().types(), root);
             }
         }
         throw new IllegalStateException("Missing root kernel for density function");

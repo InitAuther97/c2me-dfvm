@@ -10,7 +10,7 @@ import com.ishland.c2me.opts.dfc.common.ir.type.FormalType;
 import com.ishland.c2me.opts.dfc.common.ir.type.IrType;
 
 /// Non-executable HIR annotations. Sampling metadata describes context through
-/// memory edges; value markers may forward an input value and override compute.
+/// associations. Value markers may forward an input value and override compute.
 /// The defaults describe zero-cost metadata without executable memory effects.
 public interface MarkerHIRNode extends HIRNode {
 

@@ -16,11 +16,11 @@ import java.util.BitSet;
 
 /// Compilation context owning one IR graph. Each context holds exactly one
 /// graph start ({@link ProgramNode#START}) and one graph exit
-/// ({@link ProgramNode#END}). HIR kernel roots sit between them as structural
-/// anchors for pure value DAGs. In MIR, START fans out to the
+/// ({@link ProgramNode#END}). HIR kernel roots sit between them through associations
+/// as anchors for pure value DAGs. In MIR, START fans out to the
 /// {@link FunctionBeginNode} of every executable function, and every
 /// {@link ReturnNode} flows into END. A {@link ConstantPoolNode} also sits
-/// between START and END as the memory source every constant node consumes,
+/// between START and END as the owner of every pooled constant,
 /// keeping constants reachable from the program start. These structural
 /// invariants are checked by {@link GraphVerifier}.
 public class GraphContext {
@@ -48,7 +48,7 @@ public class GraphContext {
         return this.end;
     }
 
-    /// The pool every constant node consumes through a memory operand.
+    /// The pool at association operand 0 of every constant and descriptor.
     public int getConstantPool() {
         return this.constantPool;
     }

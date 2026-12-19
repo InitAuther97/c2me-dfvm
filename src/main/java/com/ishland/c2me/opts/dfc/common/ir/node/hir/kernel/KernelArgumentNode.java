@@ -10,7 +10,7 @@ import com.ishland.c2me.opts.dfc.common.ir.phase.scalar.Canonicalizer;
 import com.ishland.c2me.opts.dfc.common.ir.type.IrType;
 
 /// An argument in the owning kernel's ordered signature. The descriptor is
-/// memory operand 0. The slot identifies the input and its binding scope.
+/// association operand 0. The slot identifies the input and its binding scope.
 public record KernelArgumentNode(
         int slot,
         String name,

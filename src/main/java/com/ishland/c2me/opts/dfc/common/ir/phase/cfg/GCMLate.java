@@ -110,13 +110,13 @@ public class GCMLate implements SchedulePhase {
         if (memories.isEmpty()) return;
 
         final TypeProvider types = context.analyses().types();
-        final var entryMemory = memory.getOperands(entry);
-        Assertions.assertTrue(!entryMemory.isEmpty()
-                        && graph.getNode(entryMemory.getInt(0)) instanceof FunctionNode,
-                "Function entry %d must identify its FunctionNode through memory operand 0", entry);
-        final int descriptor = entryMemory.getInt(0);
+        final var owners = graph.getAssociation().getOperands(entry);
+        Assertions.assertTrue(!owners.isEmpty()
+                        && graph.getNode(owners.getInt(0)) instanceof FunctionNode,
+                "Function entry %d must identify its FunctionNode through association operand 0", entry);
+        final int descriptor = owners.getInt(0);
         final IntSet inputAliases = new IntOpenHashSet();
-        for (int argument : memory.getUsages(descriptor)) {
+        for (int argument : graph.getAssociation().getUsages(descriptor)) {
             if (!(graph.getNode(argument) instanceof FunctionArgumentNode)) continue;
             if (types.getType(argument) instanceof MemoryType type) {
                 Assertions.assertTrue(type.getAlias() >= 0,

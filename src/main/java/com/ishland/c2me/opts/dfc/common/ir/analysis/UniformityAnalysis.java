@@ -1,11 +1,11 @@
 package com.ishland.c2me.opts.dfc.common.ir.analysis;
 
 import com.ishland.c2me.opts.dfc.common.ir.GraphContext;
+import com.ishland.c2me.opts.dfc.common.ir.graph.AssociationKind;
 import com.ishland.c2me.opts.dfc.common.ir.graph.IrGraph;
 import com.ishland.c2me.opts.dfc.common.ir.graph.NodeIdMapping;
 import com.ishland.c2me.opts.dfc.common.ir.node.IrNode;
 import com.ishland.c2me.opts.dfc.common.ir.node.hir.kernel.FindFirstNode;
-import com.ishland.c2me.opts.dfc.common.ir.node.hir.kernel.ISTable;
 import com.ishland.c2me.opts.dfc.common.ir.node.hir.kernel.InterpolatedNode;
 import com.ishland.c2me.opts.dfc.common.ir.node.hir.kernel.IntervalSelectNode;
 import com.ishland.c2me.opts.dfc.common.ir.node.hir.kernel.KernelArgumentNode;
@@ -67,24 +67,22 @@ public final class UniformityAnalysis implements Analysis<UniformityAnalysis> {
             for (int id = pending.nextSetBit(0); id >= 0; id = pending.nextSetBit(id + 1)) {
                 pending.clear(id);
                 final IrNode node = graph.getNode(id);
-                if (node instanceof KernelArgumentNode || Builder.isSummary(node) || isCall(node)) return null;
+                if (node instanceof KernelArgumentNode || node instanceof KernelNode || isCall(node)) return null;
                 BitSet next = null;
                 if (node != null) {
                     for (int input : graph.getValue().getOperands(id)) next = union(next, slots[input]);
-                    for (int input : graph.getMemory().getOperands(id)) next = union(next, slots[input]);
                 }
                 if (Objects.equals(slots[id], next)) continue;
                 if (node instanceof KernelRootNode) {
-                    final int owner = IrNode.memory(graph, id, 0);
-                    for (int usage : graph.getMemory().getUsages(owner)) {
-                        if (isCall(graph.getNode(usage)) || graph.getNode(usage) instanceof ISTable) return null;
+                    final int owner = KernelRootNode.descriptor(graph, id);
+                    for (int usage : graph.getAssociation().getUsages(owner)) {
+                        if (AssociationKind.propagatesSummary(graph, owner, usage)) return null;
                     }
                 }
                 if (slots == varyingSlots) slots = varyingSlots.clone();
                 slots[id] = next;
                 if (node == null) continue;
                 for (int usage : graph.getValue().getUsages(id)) pending.set(usage);
-                for (int usage : graph.getMemory().getUsages(id)) pending.set(usage);
             }
         }
         return slots == varyingSlots ? this : new UniformityAnalysis(slots);
@@ -152,7 +150,7 @@ public final class UniformityAnalysis implements Analysis<UniformityAnalysis> {
                 if (graph.getNode(id) == null) continue;
                 final IrNode node = graph.getNode(id);
                 if (node instanceof KernelArgumentNode argument) {
-                    final var owner = (KernelNode) graph.getNode(IrNode.memory(graph, id, 0));
+                    final var owner = (KernelNode) graph.getNode(IrNode.association(graph, id, 0));
                     if (argument.slot() >= owner.uniformArgumentCount()) {
                         seed(id, argument.slot(), argument.slot() + 1);
                     }
@@ -162,21 +160,32 @@ public final class UniformityAnalysis implements Analysis<UniformityAnalysis> {
                 }
             }
 
-            // Roots supply implicit result dependencies to callers. Revisit a call
-            // whenever either its actual arguments or its callee summary grows.
+            // A call depends on both its actual arguments and its callee summary.
             while (!pending.isEmpty()) {
                 final int id = pending.popInt();
-                if (graph.getNode(id) instanceof KernelRootNode) {
-                    merge(IrNode.memory(graph, id, 0), id);
-                } else {
-                    propagate(id, graph.getValue().getUsages(id));
-                    propagate(id, graph.getMemory().getUsages(id));
+                for (int usage : graph.getValue().getUsages(id)) {
+                    final IrNode node = graph.getNode(usage);
+                    if (isCall(node)) {
+                        // An actual argument changed. All branches share the same bindings.
+                        for (int target : graph.getAssociation().getOperands(usage)) {
+                            bindCall(usage, node, slots[target]);
+                        }
+                    } else {
+                        merge(usage, id);
+                    }
+                }
+                for (int usage : graph.getAssociation().getUsages(id)) {
+                    final IrNode node = graph.getNode(usage);
+                    final var kind = AssociationKind.of(graph.getNode(id), node);
+                    if (kind == AssociationKind.RESULT) merge(usage, id);
+                    // Summaries only grow, so rebind just the branch that changed.
+                    else if (kind == AssociationKind.CALLEE) bindCall(usage, node, slots[id]);
                 }
             }
 
-            // The markers themselves are uniform. Only calls use these summaries.
+            // Descriptors are uniform. Only calls use these summaries.
             for (int id = 0; id < slots.length; id++) {
-                if (slots[id] != null && isSummary(graph.getNode(id))) slots[id] = null;
+                if (slots[id] != null && graph.getNode(id) instanceof KernelNode) slots[id] = null;
             }
             return new UniformityAnalysis(slots);
         }
@@ -195,33 +204,8 @@ public final class UniformityAnalysis implements Analysis<UniformityAnalysis> {
             pending.add(target);
         }
 
-        private static boolean isSummary(IrNode node) {
-            return node instanceof KernelNode || node instanceof ISTable;
-        }
-
-        private void propagate(int id, IntList usages) {
-            final boolean summary = isSummary(graph.getNode(id));
-            for (int usage : usages) {
-                final IrNode node = graph.getNode(usage);
-                if (isCall(node)) {
-                    bindCall(usage, node);
-                } else if (!summary || node instanceof ISTable) {
-                    // Union branch summaries in the table. Ignore ownership edges
-                    // from descriptors to arguments and roots.
-                    merge(usage, id);
-                }
-            }
-        }
-
-        private void bindCall(int id, IrNode node) {
+        private void bindCall(int id, IrNode node, @Nullable BitSet used) {
             final IntList args = graph.getValue().getOperands(id);
-            final IntList memory = graph.getMemory().getOperands(id);
-            // The verifier checks call shape after building the analysis.
-            if (memory.size() != 1) {
-                for (int argument : args) merge(id, argument);
-                return;
-            }
-            final BitSet used = slots[memory.getInt(0)];
             for (int i = 0; i < args.size(); i++) {
                 final int slot = parameterSlot(node, i);
                 if (slot < 0 || (used != null && used.get(slot))) merge(id, args.getInt(i));

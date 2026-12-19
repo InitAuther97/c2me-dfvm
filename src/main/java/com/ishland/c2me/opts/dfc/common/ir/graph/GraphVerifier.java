@@ -10,7 +10,6 @@ import com.ishland.c2me.opts.dfc.common.ir.node.hir.HIRNode;
 import com.ishland.c2me.opts.dfc.common.ir.node.hir.CacheNode;
 import com.ishland.c2me.opts.dfc.common.ir.node.hir.group.GroupNode;
 import com.ishland.c2me.opts.dfc.common.ir.node.hir.kernel.FindFirstNode;
-import com.ishland.c2me.opts.dfc.common.ir.node.hir.kernel.ISTable;
 import com.ishland.c2me.opts.dfc.common.ir.node.hir.kernel.InterpolatedNode;
 import com.ishland.c2me.opts.dfc.common.ir.node.hir.kernel.IntervalSelectNode;
 import com.ishland.c2me.opts.dfc.common.ir.node.hir.kernel.KernelArgumentNode;
@@ -55,17 +54,17 @@ import java.util.HashSet;
 /// All stages share the boundary rules: the graph holds exactly one
 /// {@link ProgramNode#START} and one {@link ProgramNode#END}, START has no
 /// control inputs and END has no control outputs. Every pooled constant takes
-/// memory operand 0 from the graph's constant pool, exactly once.
+/// association operand 0 from the graph's constant pool, exactly once.
 ///
-/// - {@link PhaseStage#HIR}: START points to body roots, each consuming its
-///   kernel descriptor and one result value. Bodies are pure value DAGs.
-///   Argument memory operands mark ownership. No MIR programs are defined.
+/// - {@link PhaseStage#HIR}: START points to body roots. Each root consumes
+///   one result value and supplies its kernel descriptor. Bodies are pure
+///   value DAGs. No MIR programs are defined.
 /// - {@link PhaseStage#MIR}: executable programs with
 ///   {@link FunctionBeginNode} entries and explicit block
 ///   structure ({@link IfBranchNode}, {@link BranchBeginNode},
 ///   {@link MergeNode}, {@link ReturnNode}). No {@link HIRNode}s may remain.
 ///
-/// HIR checks value/memory acyclicity and kernel ownership. Control-flow
+/// HIR checks value and summary acyclicity and kernel ownership. Control-flow
 /// successors must precede scheduling usages. MIR value/memory operand types
 /// and scheduling placement are not otherwise checked.
 public final class GraphVerifier {
@@ -80,6 +79,7 @@ public final class GraphVerifier {
         final int start = ctx.getProgramStart();
         final int end = ctx.getProgramEnd();
         verifyBoundaries(graph, start, end);
+        verifyAssociations(graph);
         verifyConstantPool(graph, start, end, ctx.getConstantPool());
         verifyControlOrdering(graph);
         switch (stage) {
@@ -123,8 +123,29 @@ public final class GraphVerifier {
         }
     }
 
-    /// The constant pool takes control from START, flows into END and is the
-    /// memory source of every pooled constant.
+    /// Endpoint roles apply across stages. Stage-specific checks below
+    /// validate cardinality, slot order, and agreement with the program table.
+    private static void verifyAssociations(IrGraph graph) {
+        for (int id = 0; id < graph.nodes().size(); id++) {
+            final IrNode node = graph.getNode(id);
+            if (node == null) continue;
+            for (int input : graph.getAssociation().getOperands(id)) {
+                check(AssociationKind.of(graph.getNode(input), node) != null,
+                        "Invalid association from %d (%s) to %d (%s)", input, name(graph, input), id, name(graph, id));
+            }
+            if (node instanceof ConstantPoolNode || IrGraph.isPooledConstant(node)
+                    || node instanceof FunctionBeginNode || node instanceof FunctionArgumentNode) {
+                check(graph.getMemory().getOperands(id).isEmpty(),
+                        "Node %d (%s) must use associations for ownership", id, name(graph, id));
+            }
+            if (node instanceof ConstantPoolNode || node instanceof FunctionNode) {
+                check(graph.getMemory().getUsages(id).isEmpty(),
+                        "Node %d (%s) cannot supply memory state", id, name(graph, id));
+            }
+        }
+    }
+
+    /// The constant pool takes control from START and flows into END.
     private static void verifyConstantPool(IrGraph graph, int start, int end, int pool) {
         check(graph.getNode(pool) instanceof ConstantPoolNode,
                 "Constant pool %d is not ConstantPoolNode.POOL", pool);
@@ -154,13 +175,13 @@ public final class GraphVerifier {
                 pools++;
             }
             if (IrGraph.isPooledConstant(node)) {
-                final IntList memory = graph.getMemory().getOperands(id);
-                check(!memory.isEmpty() && memory.getInt(0) == pool,
-                        "Pooled constant %d (%s) must have ConstantPoolNode %d as memory operand 0, got %s",
-                        id, name(graph, id), pool, memory);
-                check(memory.lastIndexOf(pool) == 0,
+                final IntList links = graph.getAssociation().getOperands(id);
+                check(!links.isEmpty() && links.getInt(0) == pool,
+                        "Pooled constant %d (%s) must have ConstantPoolNode %d as association operand 0, got %s",
+                        id, name(graph, id), pool, links);
+                check(links.lastIndexOf(pool) == 0,
                         "Pooled constant %d (%s) must consume ConstantPoolNode %d exactly once, got %s",
-                        id, name(graph, id), pool, memory);
+                        id, name(graph, id), pool, links);
             }
         }
         check(pools == 1, "Graph must contain exactly one ConstantPoolNode, got %d", pools);
@@ -172,21 +193,15 @@ public final class GraphVerifier {
         final EdgeAccessor control = graph.getControl();
         check(graph.countPrograms() == 0,
                 "HIR value DAGs must not define MIR programs, got %d", graph.countPrograms());
-        int roots = 0;
-        for (int id : control.getUsages(start)) {
-            check(graph.getNode(id) instanceof KernelRootNode || graph.getNode(id) instanceof ConstantPoolNode,
-                    "HIR START may only point to kernel roots and the constant pool, got %s at %d", name(graph, id), id);
-            if (graph.getNode(id) instanceof KernelRootNode) roots++;
-        }
-        check(roots > 0, "HIR must contain at least one kernel body root");
-        for (int id : control.getOperands(end)) {
-            check(graph.getNode(id) instanceof KernelRootNode || graph.getNode(id) instanceof ConstantPoolNode,
-                    "HIR END may only collect kernel roots and the constant pool, got %s at %d", name(graph, id), id);
-        }
+        final EdgeAccessor links = graph.getAssociation();
+        check(!links.getUsages(start).isEmpty(), "HIR must contain at least one kernel body root");
+        check(control.getUsages(start).size() == 1 && control.getOperands(end).size() == 1,
+                "Only the constant pool may use the HIR global control spine");
 
         for (int id = 0; id < graph.nodes().size(); id++) {
             if (graph.getNode(id) == null) continue;
             final IrNode node = graph.getNode(id);
+            check(graph.getMemory().getOperands(id).isEmpty(), "HIR node %d must not have memory edges", id);
             if (node instanceof ProgramNode || node instanceof ConstantPoolNode || node instanceof KernelNode
                     || node instanceof GroupNode) {
                 check(graph.getValue().getUsages(id).isEmpty(),
@@ -198,34 +213,27 @@ public final class GraphVerifier {
                             || node instanceof FunctionNode || node instanceof FunctionArgumentNode),
                     "HIR must not contain explicit control flow or memory operations: %s at %d",
                     name(graph, id), id);
+            check(control.getOperands(id).isEmpty() && control.getUsages(id).isEmpty(),
+                    "HIR body node %d (%s) must not have control edges", id, name(graph, id));
             if (node instanceof KernelRootNode) {
-                final IntList operands = control.getOperands(id);
-                final IntList usages = control.getUsages(id);
+                final IntList operands = links.getOperands(id);
+                final IntList usages = links.getUsages(id);
                 check(operands.size() == 1 && operands.getInt(0) == start
-                                && usages.size() == 1 && usages.getInt(0) == end,
+                                && usages.contains(end) && usages.indexOf(end) == usages.lastIndexOf(end),
                         "KernelRootNode %d must be structurally attached START -> root -> END", id);
-                final int owner = kernelOwner(graph, id);
-                check(!((KernelNode) graph.getNode(owner)).isForeign(),
-                        "Foreign kernel %d must not own KernelRootNode %d", owner, id);
+                check(usages.size() == 2, "KernelRootNode %d requires exactly one result association", id);
                 check(graph.getValue().getOperands(id).size() == 1,
                         "KernelRootNode %d must consume exactly one result value", id);
-                check(graph.getValue().getUsages(id).isEmpty() && graph.getMemory().getUsages(id).isEmpty(),
+                check(graph.getValue().getUsages(id).isEmpty(),
                         "KernelRootNode %d is a body anchor, not an operand", id);
-            } else {
-                check(control.getOperands(id).isEmpty() && control.getUsages(id).isEmpty(),
-                        "HIR body node %d (%s) must not have control edges", id, name(graph, id));
             }
             if (node instanceof GroupNode) {
                 verifyGroup(graph, id);
             } else if (node instanceof CacheNode) {
                 check(graph.getValue().getOperands(id).size() == 1,
                         "CacheNode %d must consume exactly one input value", id);
-                check(graph.getMemory().getOperands(id).isEmpty() && graph.getMemory().getUsages(id).isEmpty(),
-                        "CacheNode %d is a value passthrough and must not have memory edges", id);
             } else if (node instanceof BeardifierNode) {
                 verifyBeardifier(graph, types, id);
-            } else if (node instanceof ISTable table) {
-                verifyIntervalTable(graph, id, table);
             } else if (node instanceof SplineNode spline) {
                 verifySpline(graph, types, id, spline);
             } else if (node instanceof PackedVolumeNode || node instanceof UnpackVolumeNode) {
@@ -242,9 +250,7 @@ public final class GraphVerifier {
         for (int id = 0; id < graph.nodes().size(); id++) {
             if (graph.getNode(id) == null) continue;
             final IrNode node = graph.getNode(id);
-            if (node instanceof KernelRootNode) {
-                verifyKernelBody(graph, id, kernelOwner(graph, id));
-            } else if (node == KernelInvokeNode.INVOKE) {
+            if (node == KernelInvokeNode.INVOKE) {
                 verifyKernelInvocation(graph, types, id, uniformity);
             } else if (node instanceof InterpolatedNode interpolated) {
                 verifyInterpolated(graph, types, id, interpolated, uniformity);
@@ -256,13 +262,16 @@ public final class GraphVerifier {
                 check(uniformity.isUniform(id), "PackedVolumeNode %d must consume only uniform values", id);
             }
         }
+        for (int root : links.getUsages(start)) {
+            verifyKernelBody(graph, root, KernelRootNode.descriptor(graph, root));
+        }
     }
 
     private static void verifyGroup(IrGraph graph, int id) {
-        check(graph.getValue().getOperands(id).isEmpty() && graph.getMemory().getOperands(id).isEmpty(),
-                "GroupNode %d must not consume values or memory operands", id);
+        check(graph.getValue().getOperands(id).isEmpty(),
+                "GroupNode %d must not consume values", id);
         final var exports = new HashSet<String>();
-        for (int usage : graph.getMemory().getUsages(id)) {
+        for (int usage : graph.getAssociation().getUsages(id)) {
             check(graph.getNode(usage) instanceof KernelNode,
                     "GroupNode %d may only be consumed by kernel descriptors, got %d", id, usage);
             final String exportId = ((KernelNode) graph.getNode(usage)).exportId();
@@ -271,29 +280,30 @@ public final class GraphVerifier {
         }
     }
 
-    /// Roots and arguments consume exactly one descriptor marker.
+    /// Each argument has exactly one descriptor association.
     private static int kernelOwner(IrGraph graph, int id) {
-        final IntList memory = graph.getMemory().getOperands(id);
-        check(memory.size() == 1 && graph.getNode(memory.getInt(0)) instanceof KernelNode,
-                "HIR root/argument %d must have exactly one KernelNode memory operand, got %s", id, memory);
-        return memory.getInt(0);
+        final IntList links = graph.getAssociation().getOperands(id);
+        check(links.size() == 1 && graph.getNode(links.getInt(0)) instanceof KernelNode,
+                "HIR argument %d must have exactly one KernelNode association, got %s", id, links);
+        return links.getInt(0);
     }
 
     private static void verifyDescriptor(IrGraph graph, int id, KernelNode descriptor) {
         check(graph.getValue().getOperands(id).isEmpty(),
                 "KernelNode %d must not take its body as a value operand", id);
-        final IntList memory = graph.getMemory().getOperands(id);
-        check(memory.size() == 2 && graph.getNode(memory.getInt(1)) instanceof GroupNode,
-                "KernelNode %d must consume [constantPool, group] as memory operands, got %s", id, memory);
-        int roots = 0;
+        final IntList links = graph.getAssociation().getOperands(id);
+        check(links.size() >= 2 && graph.getNode(links.getInt(KernelNode.GROUP_SLOT)) instanceof GroupNode,
+                "KernelNode %d must begin with [constantPool, group] associations, got %s", id, links);
+        final int roots = links.size() - KernelNode.RESULT_SLOT;
         int volumeArguments = 0;
-        for (int usage : graph.getMemory().getUsages(id)) {
-            if (graph.getNode(usage) instanceof KernelRootNode) roots++;
+        for (int usage : graph.getAssociation().getUsages(id)) {
             if (graph.getNode(usage) instanceof KernelArgumentNode argument && argument.slot() == 0) volumeArguments++;
         }
         check(roots == (descriptor.isForeign() ? 0 : 1),
                 "KernelNode %d (%s) must own %d body roots, got %d",
                 id, descriptor.name(), descriptor.isForeign() ? 0 : 1, roots);
+        check(roots == 0 || graph.getNode(links.getInt(KernelNode.RESULT_SLOT)) instanceof KernelRootNode,
+                "KernelNode %d requires a body root at association slot %d", id, KernelNode.RESULT_SLOT);
         check(volumeArguments == (descriptor.isForeign() ? 0 : 1),
                 "KernelNode %d (%s) must own %d volume arguments, got %d",
                 id, descriptor.name(), descriptor.isForeign() ? 0 : 1, volumeArguments);
@@ -310,10 +320,10 @@ public final class GraphVerifier {
     }
 
     private static void verifyKernelInvocation(IrGraph graph, TypeProvider types, int id, UniformityAnalysis uniformity) {
-        final IntList memory = graph.getMemory().getOperands(id);
-        check(memory.size() == 1 && graph.getNode(memory.getInt(0)) instanceof KernelNode,
-                "Kernel invocation %d must consume exactly one callee as a memory operand", id);
-        verifyInvocationArguments(graph, types, id, 0, (KernelNode) graph.getNode(memory.getInt(0)), uniformity);
+        final IntList links = graph.getAssociation().getOperands(id);
+        check(links.size() == 1 && graph.getNode(links.getInt(0)) instanceof KernelNode,
+                "Kernel invocation %d must consume exactly one callee as an association operand", id);
+        verifyInvocationArguments(graph, types, id, 0, (KernelNode) graph.getNode(links.getInt(0)), uniformity);
     }
 
     private static void verifyInvocationArguments(IrGraph graph, TypeProvider types, int id, int firstArgument, KernelNode callee,
@@ -338,14 +348,13 @@ public final class GraphVerifier {
     private static void verifyInterpolated(IrGraph graph, TypeProvider types, int id, InterpolatedNode interpolated,
                                            UniformityAnalysis uniformity) {
         verifyKernelInvocation(graph, types, id, uniformity);
-        final int callee = IrNode.memory(graph, id, 0);
+        final int callee = IrNode.association(graph, id, 0);
         final KernelNode kernel = (KernelNode) graph.getNode(callee);
         final var result = TypeUtil.getValueType(types, callee);
         check(result == FormalType.TOP || result instanceof FloatType,
                 "InterpolatedNode %d requires an f32 kernel", id);
         check(kernel.parameterTypes().size() == 4 && kernel.uniformArgumentCount() == 1,
                 "InterpolatedNode %d requires a volume and three per-item offsets", id);
-        check(graph.getMemory().getUsages(id).isEmpty(), "InterpolatedNode %d produces only a value", id);
 
         final IntList volume = graph.getValue().getOperands(IrNode.data(graph, id, 0));
         for (int axis = 0; axis < 3; axis++) {
@@ -368,14 +377,10 @@ public final class GraphVerifier {
             check(TypeUtil.getValueType(types, operands.getInt(slot)) instanceof IntegerType,
                     "BeardifierNode %d offset at slot %d must be i32", id, slot);
         }
-        check(graph.getMemory().getOperands(id).isEmpty() && graph.getMemory().getUsages(id).isEmpty(),
-                "BeardifierNode %d must have only value edges", id);
     }
 
     private static void verifyVolumeOperation(IrGraph graph, TypeProvider types, int id, IrNode node) {
         final IntList operands = graph.getValue().getOperands(id);
-        check(graph.getMemory().getOperands(id).isEmpty() && graph.getMemory().getUsages(id).isEmpty(),
-                "Volume operation %d must have only value edges", id);
         if (node == PackedVolumeNode.PACK) {
             check(operands.size() == PackedVolumeNode.COMPONENT_COUNT,
                     "PackedVolumeNode %d must consume nine i32 values", id);
@@ -391,10 +396,10 @@ public final class GraphVerifier {
     }
 
     private static void verifyPredicateProbe(IrGraph graph, TypeProvider types, int id, FindFirstNode search, UniformityAnalysis uniformity) {
-        final IntList memory = graph.getMemory().getOperands(id);
-        check(memory.size() == 1 && graph.getNode(memory.getInt(0)) instanceof KernelNode,
+        final IntList links = graph.getAssociation().getOperands(id);
+        check(links.size() == 1 && graph.getNode(links.getInt(0)) instanceof KernelNode,
                 "FindFirstNode %d must consume exactly one predicate kernel", id);
-        final int callee = memory.getInt(0);
+        final int callee = links.getInt(0);
         final KernelNode predicate = (KernelNode) graph.getNode(callee);
         final var returnType = TypeUtil.getValueType(types, callee);
         check(returnType == FormalType.TOP || returnType instanceof BooleanType,
@@ -451,17 +456,12 @@ public final class GraphVerifier {
 
     private static void verifyIntervalSelect(IrGraph graph, TypeProvider types, int id, IntervalSelectNode selection, UniformityAnalysis uniformity) {
         check(!graph.getValue().getOperands(id).isEmpty(), "IntervalSelectNode %d must consume a selector value", id);
-        final IntList memory = graph.getMemory().getOperands(id);
-        check(memory.size() == 1 && graph.getNode(memory.getInt(0)) instanceof ISTable,
-                "IntervalSelectNode %d must consume exactly one ISTable as a memory operand", id);
-        final IntList branches = graph.getMemory().getOperands(memory.getInt(0));
+        final IntList branches = graph.getAssociation().getOperands(id);
+        check(branches.size() == selection.thresholds().size() + 1,
+                "IntervalSelectNode %d needs one kernel per threshold and a fallback", id);
         for (int branch : branches) {
             check(graph.getNode(branch) instanceof KernelNode, "IntervalSelectNode %d requires a kernel for branch %d", id, branch);
             verifyInvocationArguments(graph, types, id, 1, (KernelNode) graph.getNode(branch), uniformity);
-        }
-        if (selection == IntervalSelectNode.RANGE_CHOICE) {
-            check(branches.size() == 3 && branches.getInt(0) == branches.getInt(2),
-                    "Range choice %d must have three branch slots with the same kernel at both ends", id);
         }
     }
 
@@ -478,29 +478,19 @@ public final class GraphVerifier {
             check(type == FormalType.TOP || type instanceof FloatType,
                     "SplineNode %d operand %d must be f32, got %s", id, slot, type);
         }
-        check(graph.getMemory().getOperands(id).isEmpty() && graph.getMemory().getUsages(id).isEmpty(),
-                "SplineNode %d must have only value edges", id);
     }
 
-    private static void verifyIntervalTable(IrGraph graph, int id, ISTable table) {
-        check(graph.getValue().getOperands(id).isEmpty() && graph.getValue().getUsages(id).isEmpty(),
-                "ISTable %d must not have value edges", id);
-        final IntList branches = graph.getMemory().getOperands(id);
-        check(branches.size() == table.thresholds().size() + 1,
-                "ISTable %d needs one kernel per threshold and a fallback", id);
-        for (int branch : branches) {
-            check(graph.getNode(branch) instanceof KernelNode,
-                    "ISTable %d branch %d must be a KernelNode", id, branch);
-        }
-    }
-
-    /// Verify that the combined value and memory dependencies form a DAG.
+    /// Include result and call summaries to detect recursive HIR calls.
+    /// Ownership would introduce a false cycle through every used argument.
     private static void verifyHirDag(IrGraph graph) {
         final int[] remaining = new int[graph.nodes().size()];
         final IntArrayList ready = new IntArrayList();
         for (int id = 0; id < remaining.length; id++) {
             if (graph.getNode(id) == null) continue;
-            remaining[id] = graph.getValue().getOperands(id).size() + graph.getMemory().getOperands(id).size();
+            remaining[id] = graph.getValue().getOperands(id).size();
+            for (int input : graph.getAssociation().getOperands(id)) {
+                if (AssociationKind.propagatesSummary(graph, input, id)) remaining[id]++;
+            }
             if (remaining[id] == 0) ready.add(id);
         }
         int processed = 0;
@@ -510,15 +500,14 @@ public final class GraphVerifier {
             for (int usage : graph.getValue().getUsages(id)) {
                 if (--remaining[usage] == 0) ready.add(usage);
             }
-            for (int usage : graph.getMemory().getUsages(id)) {
-                if (--remaining[usage] == 0) ready.add(usage);
+            for (int usage : graph.getAssociation().getUsages(id)) {
+                if (AssociationKind.propagatesSummary(graph, id, usage) && --remaining[usage] == 0) ready.add(usage);
             }
         }
-        check(processed == graph.size(), "HIR value and metadata dependencies must form a DAG");
+        check(processed == graph.size(), "HIR value and call summary dependencies must form a DAG");
     }
 
-    /// Follow value operands and metadata to check ownership of caller
-    /// arguments. A callee descriptor marks the boundary of the traversal.
+    /// Walk the local value DAG. Inspect branch groups without entering any callee.
     private static void verifyKernelBody(IrGraph graph, int root, int owner) {
         final BitSet visited = new BitSet();
         final IntArrayList stack = new IntArrayList();
@@ -528,7 +517,6 @@ public final class GraphVerifier {
             if (visited.get(id)) continue;
             visited.set(id);
             final IrNode node = graph.getNode(id);
-            if (node instanceof KernelNode || node instanceof ConstantPoolNode) continue;
             check(!(node instanceof ProgramNode || node instanceof KernelRootNode
                             || node instanceof GroupNode),
                     "HIR body root %d consumes structural node %d as a value or metadata", root, id);
@@ -537,15 +525,14 @@ public final class GraphVerifier {
                         "Kernel body root %d uses argument %d owned by a different kernel", root, id);
                 continue;
             }
-            if (node instanceof ISTable) {
-                final int callerGroup = IrNode.memory(graph, owner, 1);
-                for (int branch : graph.getMemory().getOperands(id)) {
-                    check(IrNode.memory(graph, branch, 1) == callerGroup,
-                            "ISTable %d branch %d must use the group of caller kernel %d", id, branch, owner);
+            if (node instanceof IntervalSelectNode) {
+                final int callerGroup = IrNode.association(graph, owner, KernelNode.GROUP_SLOT);
+                for (int branch : graph.getAssociation().getOperands(id)) {
+                    check(IrNode.association(graph, branch, KernelNode.GROUP_SLOT) == callerGroup,
+                            "IntervalSelectNode %d branch %d must use the group of caller kernel %d", id, branch, owner);
                 }
             }
             stack.addAll(graph.getValue().getOperands(id));
-            stack.addAll(graph.getMemory().getOperands(id));
         }
     }
 
@@ -589,6 +576,13 @@ public final class GraphVerifier {
                     "Defined program entry %d is not connected to START %d", begin, start);
             check(returns.contains(ret),
                     "Defined program exit %d is not connected to END %d", ret, end);
+            final IntList owners = graph.getAssociation().getOperands(begin);
+            check(owners.size() == 1, "Function entry %d requires one owner association", begin);
+            final int descriptor = owners.getInt(0);
+            final IntList links = graph.getAssociation().getOperands(descriptor);
+            check(links.size() == 2 && links.getInt(FunctionNode.RESULT_SLOT) == ret
+                            && graph.getAssociation().getUsages(ret).size() == 1,
+                    "Function %d must have a unique result association from return %d", descriptor, ret);
         }
 
         // Per-node structural rules
@@ -604,6 +598,8 @@ public final class GraphVerifier {
                     // verified by verifyConstantPool
                 }
                 case FunctionBeginNode ignored -> verifyEntry(graph, id, start);
+                case FunctionArgumentNode ignored -> check(graph.getAssociation().getOperands(id).size() == 1,
+                        "Function argument %d requires one owner association", id);
                 case IfBranchNode ignored -> verifyIfBranch(graph, id);
                 case BranchBeginNode branch -> verifyBranchBegin(graph, id, branch);
                 case MergeNode ignored -> verifyMerge(graph, id);
@@ -784,12 +780,11 @@ public final class GraphVerifier {
         };
     }
 
-    /// The name of the function marked by a begin node's memory operand, or
-    /// "?" if the link is missing.
+    /// Diagnostic names also work on partially constructed graphs.
     private static String functionName(IrGraph graph, int id) {
-        final var operands = graph.getMemory().getOperands(id);
-        for (int i = 0; i < operands.size(); i++) {
-            final int operand = operands.getInt(i);
+        final var links = graph.getAssociation();
+        final var descriptors = graph.getNode(id) instanceof KernelRootNode ? links.getUsages(id) : links.getOperands(id);
+        for (int operand : descriptors) {
             final var state = graph.getNode(operand);
             if (state instanceof FunctionNode function) {
                 return function.name();

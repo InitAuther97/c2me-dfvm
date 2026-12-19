@@ -8,7 +8,7 @@ import com.ishland.c2me.opts.dfc.common.ir.phase.scalar.Canonicalizer;
 import com.ishland.c2me.opts.dfc.common.ir.type.IrType;
 import com.ishland.c2me.opts.dfc.common.ir.type.mir.ControlType;
 
-/// Pools constant nodes (descriptors, value constants, ...) through memory
+/// Pools constant nodes (descriptors, value constants, ...) through association
 /// operands so they are always reachable from the program start. The pool
 /// takes control from {@link ProgramNode#START} and flows into
 /// {@link ProgramNode#END}.

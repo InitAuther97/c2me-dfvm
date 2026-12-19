@@ -33,7 +33,7 @@ public class LoopRotationTest {
         final var value = graph.getValue();
         final int descriptor = graph.addNode(new FunctionNode("test"));
         final int entry = graph.addNode(FunctionBeginNode.BEGIN);
-        graph.getMemory().appendEdge(descriptor, entry);
+        graph.getAssociation().appendEdge(descriptor, entry);
         final int ret = graph.addNode(ReturnNode.RET);
         //                     v----------------------^
         // Begin -> Entry -> Merge -> if -> true -> merge

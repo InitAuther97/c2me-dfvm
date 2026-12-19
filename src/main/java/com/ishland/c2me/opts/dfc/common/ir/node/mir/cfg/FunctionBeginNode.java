@@ -9,8 +9,8 @@ import com.ishland.c2me.opts.dfc.common.ir.phase.scalar.Canonicalizer;
 import com.ishland.c2me.opts.dfc.common.ir.type.mir.ControlType;
 import com.ishland.c2me.opts.dfc.common.ir.type.IrType;
 
-/// Entry point of a single program: takes a memory edge from its
-/// {@link FunctionNode} as its first memory operand, marking the function it
+/// Entry point of a single program: takes an association from its
+/// {@link FunctionNode} as its first association operand, marking the function it
 /// is the control flow source of. {@link ProgramNode#START} points to the
 /// FunctionBeginNode of every executable function; traversing down from one
 /// always ends up in a single {@link ReturnNode} that post-dominates it.

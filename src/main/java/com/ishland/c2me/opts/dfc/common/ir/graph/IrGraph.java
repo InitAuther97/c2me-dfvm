@@ -26,6 +26,7 @@ public class IrGraph {
     private final EdgeList control = new EdgeList();
     private final EdgeList value   = new EdgeList();
     private final EdgeList memory  = new EdgeList();
+    private final EdgeList association = new EdgeList();
 
     private final LongArrayList programs; // high: end (32bit) | begin (32bit)
 
@@ -55,6 +56,7 @@ public class IrGraph {
         this.control.copyFrom(graph.control);
         this.value.copyFrom(graph.value);
         this.memory.copyFrom(graph.memory);
+        this.association.copyFrom(graph.association);
         this.programs.addAll(graph.programs);
         this.size = graph.size;
         this.modCount = 0;
@@ -77,31 +79,41 @@ public class IrGraph {
         try {
             value.trackTargets(listener);
             memory.trackTargets(listener);
+            association.trackTargets(listener);
             control.trackTargets(listener);
             transformation.run();
         } finally {
             value.trackTargets(null);
             memory.trackTargets(null);
+            association.trackTargets(null);
             control.trackTargets(null);
             this.listener = null;
         }
     }
 
-    /// Sets the pool that every constant node consumes through a memory
-    /// operand.
+    /// Sets the pool associated with each new constant and descriptor.
     public void setConstantPool(int constantPool) {
         this.constantPool = constantPool;
         modCount++;
         if (listener != null) listener.invalidateAll();
     }
 
-    /// Registers an executable MIR function. HIR value DAGs use kernel roots
-    /// and do not participate in this table.
+    /// Registers an executable MIR function and attaches its return to the
+    /// entry's descriptor. The program table retains stable indices for CFGs.
     public void defineProgram(int begin, int end) {
         Assertions.assertTrue(
                 getNode(begin) instanceof FunctionBeginNode && getNode(end) == ReturnNode.RET);
         final int idx = LongUtil.findByLow(programs.elements(), begin, 0, programs.size());
         Assertions.assertTrue(idx < 0, "Program starts with %d already exists", begin);
+        final IntList owners = association.getOperands(begin);
+        Assertions.assertTrue(owners.size() == 1 && getNode(owners.getInt(0)) instanceof FunctionNode,
+                "Program entry %d must have a function descriptor", begin);
+        final int descriptor = owners.getInt(0);
+        final IntList links = association.getOperands(descriptor);
+        Assertions.assertTrue(links.size() == FunctionNode.RESULT_SLOT && links.getInt(0) == constantPool
+                        && association.getUsages(end).isEmpty(),
+                "Expected a pooled, unbound function %d and unbound return %d", descriptor, end);
+        association.appendEdge(end, descriptor);
         final int realIdx = ~idx;
         programs.add(realIdx, LongUtil.make(begin, end));
         modCount++;
@@ -131,13 +143,12 @@ public class IrGraph {
         final int id = allocate(Objects.requireNonNull(node));
         if (listener != null) listener.nodeChanged(id, null, node);
         if (constantPool != -1 && isPooledConstant(node)) {
-            memory.appendEdge(constantPool, id);
+            association.appendEdge(constantPool, id);
         }
         return id;
     }
 
-    /// Whether {@code node} must consume the constant pool through a memory
-    /// operand, keeping it reachable from the program start.
+    /// Whether association operand 0 must identify the constant pool.
     static boolean isPooledConstant(IrNode node) {
         return node instanceof ConstantNode
                 || node instanceof KernelNode
@@ -151,11 +162,13 @@ public class IrGraph {
         control.allocate();
         value.allocate();
         memory.allocate();
+        association.allocate();
         if (!availableIds.isEmpty()) {
             final int prev = availableIds.popInt();
             control.recycle(prev, id);
             value.recycle(prev, id);
             memory.recycle(prev, id);
+            association.recycle(prev, id);
         }
         this.size++;
         this.modCount++;
@@ -195,6 +208,12 @@ public class IrGraph {
         return memory;
     }
 
+    /// Ordered structural links. The endpoint classes determine the
+    /// {@link AssociationKind}. Local data-flow and CFG walks skip these.
+    public EdgeAccessor getAssociation() {
+        return association;
+    }
+
     public List<IrNode> nodes() {
         return view;
     }
@@ -205,7 +224,7 @@ public class IrGraph {
 
     /// Structural revision including mutations made through edge accessors.
     public int modCount() {
-        return modCount + control.modCount() + value.modCount() + memory.modCount();
+        return modCount + control.modCount() + value.modCount() + memory.modCount() + association.modCount();
     }
 
     private NodeIdMapping compactNodes() {
@@ -228,7 +247,7 @@ public class IrGraph {
     }
 
     public boolean isOrphan(int id) {
-        return control.isOrphan(id) && memory.isOrphan(id) && value.isOrphan(id);
+        return control.isOrphan(id) && memory.isOrphan(id) && value.isOrphan(id) && association.isOrphan(id);
     }
 
     /// Remove holes without changing the relative ID order of surviving nodes.
@@ -240,6 +259,7 @@ public class IrGraph {
             this.control.purge();
             this.value.purge();
             this.memory.purge();
+            this.association.purge();
             return;
         }
         final int previousRevision = modCount();
@@ -252,6 +272,7 @@ public class IrGraph {
         control.compressGraph(ids, size);
         value.compressGraph(ids, size);
         memory.compressGraph(ids, size);
+        association.compressGraph(ids, size);
         modCount++;
         if (listener != null) listener.compressed(mapping);
         compressionListener.compressed(previousRevision, mapping);

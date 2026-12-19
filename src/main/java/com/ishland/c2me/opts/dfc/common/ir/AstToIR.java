@@ -5,7 +5,6 @@ import com.ishland.c2me.opts.dfc.common.ir.graph.IrGraph;
 import com.ishland.c2me.opts.dfc.common.ir.node.IrNode;
 import com.ishland.c2me.opts.dfc.common.ir.node.hir.CacheNode;
 import com.ishland.c2me.opts.dfc.common.ir.node.hir.kernel.FindFirstNode;
-import com.ishland.c2me.opts.dfc.common.ir.node.hir.kernel.ISTable;
 import com.ishland.c2me.opts.dfc.common.ir.node.hir.kernel.InterpolatedNode;
 import com.ishland.c2me.opts.dfc.common.ir.node.hir.kernel.IntervalSelectNode;
 import com.ishland.c2me.opts.dfc.common.ir.node.hir.kernel.KernelArgumentNode;
@@ -103,9 +102,8 @@ import java.util.Objects;
 /// coordinate. An {@link InterpolatedNode} keeps the input kernel and cell
 /// geometry together until the HIR interpolation expansion pass.
 ///
-/// An {@link IntervalSelectNode} dispatches to branch kernels through an
-/// {@link ISTable}. It supplies the same launch and coordinate operands to
-/// each branch.
+/// An {@link IntervalSelectNode} stores the thresholds and supplies the
+/// same launch and coordinate operands to each associated branch kernel.
 ///
 /// Standard body kernels take the packed launch volume followed by the
 /// work-item offset. The body unpacks the volume and computes the sample
@@ -222,18 +220,15 @@ public class AstToIR {
 
     private Kernel createKernel(KernelNode node) {
         final int descriptor = graph.addNode(node);
-        graph.getMemory().appendEdge(group, descriptor);
-        final int root = graph.addNode(KernelRootNode.ROOT);
-        graph.getMemory().appendEdge(descriptor, root);
-        graph.getControl().appendEdge(context.getProgramStart(), root);
-        graph.getControl().appendEdge(root, context.getProgramEnd());
+        graph.getAssociation().appendEdge(group, descriptor);
+        final int root = KernelRootNode.create(context, descriptor);
         return new Kernel(descriptor, root, addArgument(descriptor, 0, "volume"));
     }
 
     private int addArgument(int descriptor, int slot, String name) {
         final var kernel = (KernelNode) graph.getNode(descriptor);
         final int argument = graph.addNode(new KernelArgumentNode(slot, name, kernel.parameterTypes().get(slot)));
-        graph.getMemory().appendEdge(descriptor, argument);
+        graph.getAssociation().appendEdge(descriptor, argument);
         return argument;
     }
 
@@ -524,19 +519,19 @@ public class AstToIR {
     private int noiseKernel(ForeignKernelStamp stamp, int uniformArgumentCount) {
         return noiseKernels.computeIfAbsent(stamp, key -> {
             final int callee = graph.addNode(new KernelNode(key.target(), key, uniformArgumentCount));
-            graph.getMemory().appendEdge(group, callee);
+            graph.getAssociation().appendEdge(group, callee);
             return callee;
         });
     }
 
     private int mapIntervalSelect(IntervalSelectDensityFunction function, Map<DensityFunction, Integer> mapped, Coordinates coordinates) {
         final int selector = mapFunction(function.input(), mapped, coordinates);
-        final int table = graph.addNode(new ISTable(function.thresholds()));
+        final int select = addIntervalSelect(function.thresholds(), selector, coordinates);
         for (DensityFunction branch : function.functions()) {
             final int callee = buildKernel(branch, coordinates.launch());
-            graph.getMemory().appendEdge(callee, table);
+            graph.getAssociation().appendEdge(callee, select);
         }
-        return addIntervalSelect(IntervalSelectNode.INTERVAL_SELECT, selector, table, coordinates);
+        return select;
     }
 
     private int mapRangeChoice(RangeChoiceDensityFunction function, Map<DensityFunction, Integer> mapped, Coordinates coordinates) {
@@ -545,20 +540,19 @@ public class AstToIR {
         final float max = function.maxExclusive();
         // Equal thresholds leave the middle branch unreachable for an empty range.
         final FloatList thresholds = min < max ? FloatList.of(min, max) : FloatList.of(0.0F, 0.0F);
-        final int table = graph.addNode(new ISTable(thresholds));
+        final int select = addIntervalSelect(thresholds, selector, coordinates);
         final int outside = buildKernel(function.whenOutOfRange(), coordinates.launch());
         final int inside = buildKernel(function.whenInRange(), coordinates.launch());
-        graph.getMemory().appendEdge(outside, table);
-        graph.getMemory().appendEdge(inside, table);
-        graph.getMemory().appendEdge(outside, table);
-        return addIntervalSelect(IntervalSelectNode.RANGE_CHOICE, selector, table, coordinates);
+        graph.getAssociation().appendEdge(outside, select);
+        graph.getAssociation().appendEdge(inside, select);
+        graph.getAssociation().appendEdge(outside, select);
+        return select;
     }
 
-    private int addIntervalSelect(IntervalSelectNode operation, int selector, int table, Coordinates coordinates) {
+    private int addIntervalSelect(FloatList thresholds, int selector, Coordinates coordinates) {
         final Point offset = coordinates.offset();
-        final int select = addNode(operation, selector, packVolume(coordinates.launch()), offset.x(), offset.y(), offset.z());
-        graph.getMemory().appendEdge(table, select);
-        return select;
+        return addNode(new IntervalSelectNode(thresholds), selector, packVolume(coordinates.launch()),
+                offset.x(), offset.y(), offset.z());
     }
 
     private int mapUnary(UnaryOperationDensityFunction unary, Map<DensityFunction, Integer> mapped, Coordinates coordinates) {
@@ -741,7 +735,7 @@ public class AstToIR {
         final Point position = coordinates.position();
         final int result = addNode(new InterpolatedNode(interpolated.cellSizeXz(), interpolated.cellSizeY()),
                 packVolume(launch), position.x(), position.y(), position.z());
-        graph.getMemory().appendEdge(callee, result);
+        graph.getAssociation().appendEdge(callee, result);
         return result;
     }
 
@@ -783,7 +777,7 @@ public class AstToIR {
                 topY,
                 coordinates.offset().x(),
                 coordinates.offset().z());
-        graph.getMemory().appendEdge(predicate, findFirst);
+        graph.getAssociation().appendEdge(predicate, findFirst);
         return addNode(FPConvertNode.I2F, findFirst);
     }
 
@@ -820,7 +814,7 @@ public class AstToIR {
 
     private int invoke(int callee, int... arguments) {
         final int invoke = addNode(KernelInvokeNode.INVOKE, arguments);
-        graph.getMemory().appendEdge(callee, invoke);
+        graph.getAssociation().appendEdge(callee, invoke);
         return invoke;
     }
 

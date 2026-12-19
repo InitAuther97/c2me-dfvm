@@ -212,7 +212,7 @@ public class EdgeList implements EdgeAccessor {
         compressGraph(mapping, actualSize);
     }
 
-    /// IrGraph reports the complete renumbering once for all three edge lists.
+    /// IrGraph reports the complete renumbering once for all edge lists.
     void compressGraph(IntList mapping, int actualSize) {
         modCount++;
         // Begin edge rewrite

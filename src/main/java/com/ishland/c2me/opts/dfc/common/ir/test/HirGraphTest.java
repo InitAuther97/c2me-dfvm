@@ -35,10 +35,10 @@ public class HirGraphTest {
     private static int descriptor(IrGraph graph, KernelNode node) {
         final int group = graph.addNode(GroupNode.TAG);
         final int descriptor = graph.addNode(node);
-        graph.getMemory().appendEdge(group, descriptor);
+        graph.getAssociation().appendEdge(group, descriptor);
         if (!node.isForeign()) {
             final int volume = graph.addNode(new KernelArgumentNode(0, "volume", VolumeType.INSTANCE));
-            graph.getMemory().appendEdge(descriptor, volume);
+            graph.getAssociation().appendEdge(descriptor, volume);
         }
         return descriptor;
     }
@@ -48,23 +48,20 @@ public class HirGraphTest {
         final var type = IntegerType.range(1, 10);
         final int descriptor = descriptor(graph, new KernelNode(name, KernelNode.launchParameterTypes(List.of(type)), 1));
         final int argument = graph.addNode(new KernelArgumentNode(1, "x", type));
-        graph.getMemory().appendEdge(descriptor, argument);
+        graph.getAssociation().appendEdge(descriptor, argument);
         return new Body(descriptor, argument, root(ctx, descriptor, argument));
     }
 
     private static int root(GraphContext ctx, int descriptor, int result) {
         final IrGraph graph = ctx.getIrGraph();
-        final int root = graph.addNode(KernelRootNode.ROOT);
-        graph.getMemory().appendEdge(descriptor, root);
+        final int root = KernelRootNode.create(ctx, descriptor);
         graph.getValue().appendEdge(result, root);
-        graph.getControl().appendEdge(ctx.getProgramStart(), root);
-        graph.getControl().appendEdge(root, ctx.getProgramEnd());
         return root;
     }
 
     private static int invoke(IrGraph graph, int callee, int... arguments) {
         final int invoke = graph.addNode(KernelInvokeNode.INVOKE);
-        graph.getMemory().appendEdge(callee, invoke);
+        graph.getAssociation().appendEdge(callee, invoke);
         final int volume = graph.addNode(PackedVolumeNode.PACK);
         final int zero = graph.addNode(new IntConstantNode(0));
         final int one = graph.addNode(new IntConstantNode(1));
@@ -114,7 +111,7 @@ public class HirGraphTest {
     public void testRootMustReachGlobalEnd() {
         final GraphContext ctx = new GraphContext();
         final Body body = body(ctx, "sample");
-        ctx.getIrGraph().getControl().removeEdge(body.root(), ctx.getProgramEnd());
+        ctx.getIrGraph().getAssociation().removeEdge(body.root(), ctx.getProgramEnd());
         expectViolation(ctx, "START -> root -> END");
     }
 
@@ -128,14 +125,14 @@ public class HirGraphTest {
     public void testArgumentRequiresOwnerMarker() {
         final GraphContext ctx = new GraphContext();
         final Body body = body(ctx, "sample");
-        ctx.getIrGraph().getMemory().removeEdge(body.descriptor(), body.argument());
-        expectViolation(ctx, "exactly one KernelNode memory operand");
+        ctx.getIrGraph().getAssociation().removeEdge(body.descriptor(), body.argument());
+        expectViolation(ctx, "exactly one KernelNode association");
     }
 
     public void testRootRequiresOwnerMarker() {
         final GraphContext ctx = new GraphContext();
         final Body body = body(ctx, "sample");
-        ctx.getIrGraph().getMemory().removeEdge(body.descriptor(), body.root());
+        ctx.getIrGraph().getAssociation().removeEdge(body.root(), body.descriptor());
         expectViolation(ctx, "must own 1 body roots");
     }
 
@@ -251,7 +248,7 @@ public class HirGraphTest {
         final Body first = body(ctx, "first");
         final Body second = body(ctx, "second");
         final int duplicate = graph.addNode(new KernelArgumentNode(1, "x", IntegerType.range(1, 10)));
-        graph.getMemory().appendEdge(first.descriptor(), duplicate);
+        graph.getAssociation().appendEdge(first.descriptor(), duplicate);
         final int result = graph.addNode(AddINode.ADD_I);
         graph.getValue().appendEdge(first.argument(), result);
         graph.getValue().appendEdge(duplicate, result);
@@ -267,7 +264,8 @@ public class HirGraphTest {
         final GraphContext ctx = new GraphContext();
         final IrGraph graph = ctx.getIrGraph();
         final Body body = body(ctx, "sample");
-        graph.getControl().removeEdge(body.root(), ctx.getProgramEnd());
+        graph.getAssociation().removeEdge(body.root(), ctx.getProgramEnd());
+        graph.getAssociation().removeEdge(body.root(), body.descriptor());
         final Canonicalizer canonicalizer = new Canonicalizer(ctx);
         for (int id = 0; id < graph.nodes().size(); id++) canonicalizer.addToWorkQueue(id);
         canonicalizer.run();

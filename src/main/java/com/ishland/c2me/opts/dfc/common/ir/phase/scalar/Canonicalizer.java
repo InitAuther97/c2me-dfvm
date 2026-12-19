@@ -3,6 +3,7 @@ package com.ishland.c2me.opts.dfc.common.ir.phase.scalar;
 import com.ishland.c2me.opts.dfc.common.ir.GraphContext;
 import com.ishland.c2me.opts.dfc.common.ir.analysis.TypeAnalysis;
 import com.ishland.c2me.opts.dfc.common.ir.analysis.TypeProvider;
+import com.ishland.c2me.opts.dfc.common.ir.graph.AssociationKind;
 import com.ishland.c2me.opts.dfc.common.ir.graph.EdgeAccessor;
 import com.ishland.c2me.opts.dfc.common.ir.graph.value.GraphUtil;
 import com.ishland.c2me.opts.dfc.common.ir.graph.IrGraph;
@@ -53,6 +54,7 @@ public class Canonicalizer implements Runnable {
         remove(graph.getControl(), id);
         remove(graph.getValue(), id);
         remove(graph.getMemory(), id);
+        remove(graph.getAssociation(), id);
         graph.removeNode(id);
     }
 
@@ -89,8 +91,10 @@ public class Canonicalizer implements Runnable {
                             solver.enqueue(id);
                             for (int usage : graph.getValue().getUsages(id)) addToWorkQueue(usage);
                             for (int usage : graph.getMemory().getUsages(id)) addToWorkQueue(usage);
+                            for (int usage : graph.getAssociation().getUsages(id)) addToWorkQueue(usage);
                             for (int input : graph.getValue().getOperands(id)) addToWorkQueue(input);
                             for (int input : graph.getMemory().getOperands(id)) addToWorkQueue(input);
+                            for (int input : graph.getAssociation().getOperands(id)) addToWorkQueue(input);
                         }
                     }
                     // New operands must have types before the next peephole.
@@ -109,5 +113,8 @@ public class Canonicalizer implements Runnable {
         final var graph = context.getIrGraph();
         for (int usage : graph.getValue().getUsages(id)) pending.set(usage);
         for (int usage : graph.getMemory().getUsages(id)) pending.set(usage);
+        for (int usage : graph.getAssociation().getUsages(id)) {
+            if (AssociationKind.propagatesSummary(graph, id, usage)) pending.set(usage);
+        }
     }
 }

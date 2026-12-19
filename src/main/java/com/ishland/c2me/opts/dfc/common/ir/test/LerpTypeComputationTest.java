@@ -147,21 +147,18 @@ public class LerpTypeComputationTest {
         final IrGraph graph = ctx.getIrGraph();
         final int group = graph.addNode(GroupNode.TAG);
         final int descriptor = graph.addNode(new KernelNode("lerpType", KernelNode.launchParameterTypes(List.of(alpha, start, end)), 1));
-        graph.getMemory().appendEdge(group, descriptor);
+        graph.getAssociation().appendEdge(group, descriptor);
         final int volume = graph.addNode(new KernelArgumentNode(0, "volume", VolumeType.INSTANCE));
-        graph.getMemory().appendEdge(descriptor, volume);
+        graph.getAssociation().appendEdge(descriptor, volume);
         final int lerp = graph.addNode(node);
         final FloatType[] types = {alpha, start, end};
         for (int i = 0; i < types.length; i++) {
             final int argument = graph.addNode(new KernelArgumentNode(i + 1, "arg" + i, types[i]));
-            graph.getMemory().appendEdge(descriptor, argument);
+            graph.getAssociation().appendEdge(descriptor, argument);
             graph.getValue().appendEdge(argument, lerp);
         }
-        final int root = graph.addNode(KernelRootNode.ROOT);
-        graph.getMemory().appendEdge(descriptor, root);
+        final int root = KernelRootNode.create(ctx, descriptor);
         graph.getValue().appendEdge(lerp, root);
-        graph.getControl().appendEdge(ctx.getProgramStart(), root);
-        graph.getControl().appendEdge(root, ctx.getProgramEnd());
         return (FloatType) node.compute(graph, lerp, ctx.analyses().knownTypes(), ctx);
     }
 }

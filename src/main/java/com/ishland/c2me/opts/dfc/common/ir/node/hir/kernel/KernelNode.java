@@ -21,14 +21,11 @@ import java.util.List;
 /// return value type (FormalType.TOP by default) used as this node's initial
 /// type, and the metadata of a foreign implementation, if any.
 ///
-/// A body kernel's actual return type is solved from the value consumed by
-/// its {@link KernelRootNode} by {@link com.ishland.c2me.opts.dfc.common.ir.analysis.TypeAnalysis}.
-/// That dependency is a lookup, not an edge, so the descriptor stays a root
-/// node of the body and no loop forms through the kernel body. Roots and arguments take
-/// memory edges from this descriptor purely as ownership markers. Invocations
-/// take a memory edge from it to mark their callee.
+/// A body kernel gets its result type from its {@link KernelRootNode}.
+/// Associations from this descriptor mark argument ownership and call targets.
 ///
-/// Memory operands are [constantPool, group]. The group scopes value numbering
+/// Association operands are [constantPool, group, optional body root].
+/// The group scopes value numbering
 /// and cache sharing. The ordered parameter types describe call operands.
 /// Slot 0 is the packed launch volume. The first {@code uniformArgumentCount}
 /// slots are bound once per launch.
@@ -47,6 +44,9 @@ public record KernelNode(
         int uniformArgumentCount,
         @Nullable String exportId
 ) implements HIRNode {
+
+    public static final int GROUP_SLOT = 1;
+    public static final int RESULT_SLOT = 2;
 
     public KernelNode {
         parameterTypes = List.copyOf(parameterTypes);
@@ -123,26 +123,9 @@ public record KernelNode(
             // The shared descriptor keeps the bound over the whole signature.
             return null;
         }
-        final int root = findRoot(graph, id);
-        if (root == -1) {
-            return null; // body not attached yet
-        }
-        final var returned = graph.getValue().getOperands(root);
-        if (returned.isEmpty()) {
-            return null; // body is still being constructed
-        }
-        return TypeUtil.getValueType(types, returned.getInt(0));
-    }
-
-    private static int findRoot(IrGraph graph, int id) {
-        final var usages = graph.getMemory().getUsages(id);
-        for (int i = 0; i < usages.size(); i++) {
-            final int usage = usages.getInt(i);
-            if (graph.getNode(usage) instanceof KernelRootNode) {
-                return usage;
-            }
-        }
-        return -1;
+        final var links = graph.getAssociation().getOperands(id);
+        if (links.size() <= RESULT_SLOT) return null; // Still being constructed.
+        return TypeUtil.getValueType(types, links.getInt(RESULT_SLOT));
     }
 
     @Override

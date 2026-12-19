@@ -40,7 +40,7 @@ public class GraphVerifierTest {
         final var control = graph.getControl();
         final int descriptor = graph.addNode(new FunctionNode("test"));
         final int entry = graph.addNode(FunctionBeginNode.BEGIN);
-        graph.getMemory().appendEdge(descriptor, entry);
+        graph.getAssociation().appendEdge(descriptor, entry);
         final int ret = graph.addNode(ReturnNode.RET);
         final int ifNode = graph.addNode(IfBranchNode.BRANCH);
         final int btTrue = graph.addNode(BranchBeginNode.TRUE);
@@ -157,7 +157,7 @@ public class GraphVerifierTest {
         final var control = graph.getControl();
         final int descriptor = graph.addNode(new FunctionNode("test"));
         final int entry = graph.addNode(FunctionBeginNode.BEGIN);
-        graph.getMemory().appendEdge(descriptor, entry);
+        graph.getAssociation().appendEdge(descriptor, entry);
         final int ret = graph.addNode(ReturnNode.RET);
         final int ifNode = graph.addNode(IfBranchNode.BRANCH);
         final int btTrue = graph.addNode(BranchBeginNode.TRUE);
@@ -200,7 +200,7 @@ public class GraphVerifierTest {
         // A second entry under START that was never defineProgram-ed
         final int descriptor2 = graph.addNode(new FunctionNode("other"));
         final int entry2 = graph.addNode(FunctionBeginNode.BEGIN);
-        graph.getMemory().appendEdge(descriptor2, entry2);
+        graph.getAssociation().appendEdge(descriptor2, entry2);
         final int ret2 = graph.addNode(ReturnNode.RET);
         graph.getControl().appendEdge(ctx.getProgramStart(), entry2);
         graph.getControl().appendEdge(entry2, ret2);

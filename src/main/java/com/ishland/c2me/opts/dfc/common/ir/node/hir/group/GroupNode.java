@@ -15,7 +15,7 @@ public enum GroupNode implements MarkerHIRNode {
         if (!(graph.getNode(group) instanceof GroupNode)) {
             throw new IllegalArgumentException("Expected a kernel group at " + group);
         }
-        for (int id : graph.getMemory().getUsages(group)) {
+        for (int id : graph.getAssociation().getUsages(group)) {
             if (graph.getNode(id) instanceof KernelNode kernel && exportId.equals(kernel.exportId())) {
                 return id;
             }

@@ -13,7 +13,7 @@ import com.ishland.c2me.opts.dfc.common.ir.type.IrType;
 import java.util.Objects;
 
 /// An input argument of a function: a value read at the function entry. The
-/// node takes a memory edge from its {@link FunctionNode} to mark which
+/// node takes an association from its {@link FunctionNode} to mark which
 /// function declares it, which also keeps arguments of different functions
 /// distinct in value numbering. The declared {@code type} is an assumption
 /// the function body and its callers must agree on.

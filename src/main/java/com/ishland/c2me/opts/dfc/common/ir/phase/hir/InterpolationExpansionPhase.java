@@ -40,7 +40,7 @@ public final class InterpolationExpansionPhase extends HIRCanonicalizationPhase 
 
     private void expand(int id, InterpolatedNode interpolated) {
         final var args = graph.getValue().getOperands(id);
-        final var expansion = new Expansion(graph, canonicalizer, IrNode.memory(graph, id, 0), args.getInt(0));
+        final var expansion = new Expansion(graph, canonicalizer, IrNode.association(graph, id, 0), args.getInt(0));
         final Axis x = expansion.axis(args.getInt(1), UnpackVolumeNode.ORIGIN_X, interpolated.cellSizeXz());
         final Axis y = expansion.axis(args.getInt(2), UnpackVolumeNode.ORIGIN_Y, interpolated.cellSizeY());
         final Axis z = expansion.axis(args.getInt(3), UnpackVolumeNode.ORIGIN_Z, interpolated.cellSizeXz());
@@ -73,7 +73,7 @@ public final class InterpolationExpansionPhase extends HIRCanonicalizationPhase 
 
         private int corner(int x, int y, int z) {
             final int invoke = add(KernelInvokeNode.INVOKE, volume, x, y, z);
-            graph.getMemory().appendEdge(callee, invoke);
+            graph.getAssociation().appendEdge(callee, invoke);
             return invoke;
         }
 

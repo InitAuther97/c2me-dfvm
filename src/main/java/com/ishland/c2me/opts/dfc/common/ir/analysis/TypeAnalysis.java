@@ -1,10 +1,9 @@
 package com.ishland.c2me.opts.dfc.common.ir.analysis;
 
 import com.ishland.c2me.opts.dfc.common.ir.GraphContext;
-import com.ishland.c2me.opts.dfc.common.ir.LongUtil;
+import com.ishland.c2me.opts.dfc.common.ir.graph.AssociationKind;
 import com.ishland.c2me.opts.dfc.common.ir.graph.IrGraph;
 import com.ishland.c2me.opts.dfc.common.ir.graph.NodeIdMapping;
-import com.ishland.c2me.opts.dfc.common.ir.node.hir.kernel.KernelRootNode;
 import com.ishland.c2me.opts.dfc.common.ir.node.hir.kernel.PackedVolumeNode;
 import com.ishland.c2me.opts.dfc.common.ir.node.mir.cfg.ReturnNode;
 import com.ishland.c2me.opts.dfc.common.ir.node.mir.PathSelectionNode;
@@ -138,20 +137,13 @@ public final class TypeAnalysis implements Analysis<TypeAnalysis>, TypeProvider 
             mapping.remapInPlace(pending);
         }
 
-        /// Rewiring can change which IDs a descriptor or extractor reads even
-        /// when the type of the root, return, or packed volume stays the same.
+        /// A return's control type and a packed volume's marker type do not
+        /// reflect changes to their operands. Revisit the readers directly.
         public void enqueue(int id) {
             pending.set(id);
             final var node = graph.getNode(id);
-            if (node instanceof KernelRootNode) {
-                for (int owner : graph.getMemory().getOperands(id)) pending.set(owner);
-            } else if (node instanceof ReturnNode) {
-                for (int i = 0; i < graph.countPrograms(); i++) {
-                    final long program = graph.getProgramAt(i);
-                    if (LongUtil.getHigh(program) != id) continue;
-                    for (int owner : graph.getMemory().getOperands(LongUtil.getLow(program))) pending.set(owner);
-                    break;
-                }
+            if (node instanceof ReturnNode) {
+                for (int owner : graph.getAssociation().getUsages(id)) pending.set(owner);
             } else if (node instanceof PackedVolumeNode) {
                 for (int usage : graph.getValue().getUsages(id)) pending.set(usage);
             }
@@ -206,6 +198,9 @@ public final class TypeAnalysis implements Analysis<TypeAnalysis>, TypeProvider 
             for (int usage : graph.getValue().getUsages(id)) enqueue(usage);
             for (int usage : graph.getMemory().getUsages(id)) enqueue(usage);
             for (int usage : graph.getControl().getUsages(id)) enqueue(usage);
+            for (int usage : graph.getAssociation().getUsages(id)) {
+                if (AssociationKind.propagatesSummary(graph, id, usage)) enqueue(usage);
+            }
             if (changed != null) changed.accept(id);
         }
 

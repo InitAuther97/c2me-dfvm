@@ -40,7 +40,7 @@ public final class GraphFixture {
     public GraphFixture() {
         final int descriptor = graph.addNode(new FunctionNode("test"));
         entry = graph.addNode(FunctionBeginNode.BEGIN);
-        graph.getMemory().appendEdge(descriptor, entry);
+        graph.getAssociation().appendEdge(descriptor, entry);
         ret = graph.addNode(ReturnNode.RET);
         graph.getControl().appendEdge(context.getProgramStart(), entry);
         graph.getControl().appendEdge(entry, ret);

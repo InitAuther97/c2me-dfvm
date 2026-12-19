@@ -10,18 +10,27 @@ import com.ishland.c2me.opts.dfc.common.ir.phase.scalar.Canonicalizer;
 import com.ishland.c2me.opts.dfc.common.ir.type.IrType;
 import com.ishland.c2me.opts.dfc.common.ir.type.mir.FloatType;
 import com.ishland.c2me.opts.dfc.common.ir.type.util.TypeUtil;
+import it.unimi.dsi.fastutil.floats.FloatImmutableList;
+import it.unimi.dsi.fastutil.floats.FloatList;
 
 /// Selects a branch kernel for the current work item. Value operand 0 is the
 /// f32 selector. Value operand 1 is the packed volume, followed by the
-/// remaining branch arguments. Memory operand 0 is its {@link ISTable}. Select the first
-/// threshold strictly greater than the selector, or the fallback when none
-/// matches, including when the selector is NaN.
-public enum IntervalSelectNode implements HIRNode {
+/// remaining branch arguments. For n thresholds, association operands 0
+/// through n are the ordered branch kernels. Select the first threshold
+/// strictly greater than the selector, falling back to branch n.
+public record IntervalSelectNode(FloatList thresholds) implements HIRNode {
 
-    INTERVAL_SELECT,
-
-    /// Two thresholds with the same branch kernel at both ends of the table.
-    RANGE_CHOICE;
+    public IntervalSelectNode {
+        thresholds = new FloatImmutableList(thresholds);
+        float previous = Float.NEGATIVE_INFINITY;
+        for (int i = 0; i < thresholds.size(); i++) {
+            final float threshold = thresholds.getFloat(i);
+            if (Float.isNaN(threshold) || Float.compare(previous, threshold) > 0) {
+                throw new IllegalArgumentException("Interval select thresholds must be ordered and non-NaN");
+            }
+            previous = threshold;
+        }
+    }
 
     @Override
     public void lowerToMid(IrGraph graph, int id, Canonicalizer canonicalizer) {
@@ -35,7 +44,13 @@ public enum IntervalSelectNode implements HIRNode {
 
     @Override
     public IrType compute(IrGraph graph, int id, TypeProvider types, GraphContext ctx) {
-        return TypeUtil.getValueType(types, IrNode.memory(graph, id, 0));
+        IrType result = FloatType.TOP;
+        for (int branch : graph.getAssociation().getOperands(id)) {
+            final IrType branchType = TypeUtil.getValueType(types, branch);
+            if (!branchType.isDetermined()) return FloatType.TOP;
+            result = result.meet(branchType);
+        }
+        return result;
     }
 
     @Override
@@ -45,7 +60,12 @@ public enum IntervalSelectNode implements HIRNode {
 
     @Override
     public boolean isEqual(IrNode that) {
-        return that == this;
+        return equals(that);
+    }
+
+    @Override
+    public int hash() {
+        return hashCode();
     }
 
     @Override

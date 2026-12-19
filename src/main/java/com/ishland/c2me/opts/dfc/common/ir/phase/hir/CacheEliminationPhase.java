@@ -8,7 +8,6 @@ import com.ishland.c2me.opts.dfc.common.ir.node.hir.CacheNode;
 import com.ishland.c2me.opts.dfc.common.ir.node.hir.group.GroupNode;
 import com.ishland.c2me.opts.dfc.common.ir.node.hir.kernel.KernelNode;
 import com.ishland.c2me.opts.dfc.common.ir.node.hir.kernel.KernelRootNode;
-import com.ishland.c2me.opts.dfc.common.ir.node.mir.cfg.ConstantPoolNode;
 import com.ishland.c2me.opts.dfc.common.ir.phase.HighTierPhase;
 import it.unimi.dsi.fastutil.ints.Int2ObjectMap;
 import it.unimi.dsi.fastutil.ints.Int2ObjectOpenHashMap;
@@ -67,8 +66,8 @@ public class CacheEliminationPhase implements HighTierPhase {
 
     /// The input is expected to satisfy the verified HIR ownership/DAG contracts.
     private static int groupOfRoot(IrGraph graph, int root) {
-        final int descriptor = IrNode.memory(graph, root, 0);
-        final int group = IrNode.memory(graph, descriptor, 1);
+        final int descriptor = KernelRootNode.descriptor(graph, root);
+        final int group = IrNode.association(graph, descriptor, KernelNode.GROUP_SLOT);
         if (!(graph.getNode(group) instanceof GroupNode)) {
             throw new IllegalStateException("Kernel root " + root + " has no group");
         }
@@ -83,10 +82,7 @@ public class CacheEliminationPhase implements HighTierPhase {
             final int id = stack.popInt();
             if (reachable.get(id)) continue;
             reachable.set(id);
-            final IrNode node = graph.getNode(id);
-            if (node instanceof KernelNode || node instanceof ConstantPoolNode) continue;
             stack.addAll(graph.getValue().getOperands(id));
-            stack.addAll(graph.getMemory().getOperands(id));
         }
     }
 
@@ -99,8 +95,9 @@ public class CacheEliminationPhase implements HighTierPhase {
                     "Cache node " + cache + " must have exactly one input, got " + operands);
         }
         if (!graph.getMemory().getOperands(cache).isEmpty() || !graph.getMemory().getUsages(cache).isEmpty()
+                || !graph.getAssociation().getOperands(cache).isEmpty() || !graph.getAssociation().getUsages(cache).isEmpty()
                 || !graph.getControl().getOperands(cache).isEmpty() || !graph.getControl().getUsages(cache).isEmpty()) {
-            throw new IllegalStateException("Cache node " + cache + " must not have memory or control edges");
+            throw new IllegalStateException("Cache node " + cache + " must have only value edges");
         }
         final int input = operands.getInt(0);
         final IntList usages = value.getUsages(cache);

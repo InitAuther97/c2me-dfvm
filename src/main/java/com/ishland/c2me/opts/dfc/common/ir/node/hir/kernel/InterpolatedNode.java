@@ -12,7 +12,7 @@ import com.ishland.c2me.opts.dfc.common.ir.type.IrType;
 import com.ishland.c2me.opts.dfc.common.ir.type.mir.FloatType;
 import com.ishland.c2me.opts.dfc.common.ir.type.util.TypeUtil;
 
-/// Interpolates the f32 kernel at memory operand 0. Value operands are
+/// Interpolates the f32 kernel at association operand 0. Value operands are
 /// [packed child volume, block X, block Y, block Z]. The block position is
 /// absolute. Corner invocations take offsets relative to the child origin.
 public record InterpolatedNode(int cellSizeXz, int cellSizeY) implements HIRNode {
@@ -31,7 +31,7 @@ public record InterpolatedNode(int cellSizeXz, int cellSizeY) implements HIRNode
     @Override
     public IrType compute(IrGraph graph, int id, TypeProvider types, GraphContext ctx) {
         // Match InterpolatedDensityFunction.getRange() as the callee type stabilizes.
-        final IrType input = TypeUtil.getValueType(types, IrNode.memory(graph, id, 0));
+        final IrType input = TypeUtil.getValueType(types, IrNode.association(graph, id, 0));
         return input.isDetermined() ? input : FloatType.TOP;
     }
 
