@@ -10,7 +10,6 @@ import com.ishland.c2me.opts.dfc.common.ir.node.IrNode;
 import com.ishland.c2me.opts.dfc.common.ir.node.hir.kernel.KernelArgumentNode;
 import com.ishland.c2me.opts.dfc.common.ir.node.hir.kernel.KernelNode;
 import com.ishland.c2me.opts.dfc.common.ir.node.hir.kernel.KernelRootNode;
-import com.ishland.c2me.opts.dfc.common.ir.stamp.ForeignKernelStamp;
 import org.jetbrains.annotations.Nullable;
 
 import java.util.BitSet;
@@ -27,17 +26,18 @@ public final class UniformityAnalysis implements Analysis<UniformityAnalysis> {
 
     /// One bit per node per axis. Global snapshots use graph IDs. IPO
     /// contexts use the compact indices of their kernel body.
-    static final class Axes extends LocalAnalysis.Facts<Integer> {
+    static final class Axes {
+        private final @Nullable Kernel kernel;
         private final BitSet x;
         private final BitSet y;
         private final BitSet z;
 
-        Axes(@Nullable Kernel kernel) {
+        private Axes(@Nullable Kernel kernel) {
             this(kernel, new BitSet(), new BitSet(), new BitSet());
         }
 
         private Axes(@Nullable Kernel kernel, BitSet x, BitSet y, BitSet z) {
-            super(kernel);
+            this.kernel = kernel;
             this.x = x;
             this.y = y;
             this.z = z;
@@ -51,19 +51,13 @@ public final class UniformityAnalysis implements Analysis<UniformityAnalysis> {
             return new Axes(kernel, (BitSet) x.clone(), (BitSet) y.clone(), (BitSet) z.clone());
         }
 
-        @Override
-        Integer get(int id) {
-            final int index = index(id);
-            return (x.get(index) ? AXIS_X : 0) | (y.get(index) ? AXIS_Y : 0) | (z.get(index) ? AXIS_Z : 0);
+        private int index(int id) {
+            return kernel == null ? id : kernel.checkedIndex(id);
         }
 
-        @Override
-        void set(int id, Integer mask) {
+        int get(int id) {
             final int index = index(id);
-            if ((mask & ~ALL_AXES) != 0) throw new IllegalArgumentException("Invalid axis mask " + mask);
-            x.set(index, (mask & AXIS_X) != 0);
-            y.set(index, (mask & AXIS_Y) != 0);
-            z.set(index, (mask & AXIS_Z) != 0);
+            return (x.get(index) ? AXIS_X : 0) | (y.get(index) ? AXIS_Y : 0) | (z.get(index) ? AXIS_Z : 0);
         }
 
         BitSet nodes(int axis) {
@@ -80,68 +74,107 @@ public final class UniformityAnalysis implements Analysis<UniformityAnalysis> {
         }
     }
 
-    /// Generic queries read formal masks from the declaration. In a bound
-    /// solve the framework has already seeded each formal from the caller.
-    static final class Local extends LocalAnalysis<KernelUniformityContext, Integer, Axes> {
+    /// One set of axis bitsets per solve. Verification uses the declared
+    /// uniform prefix even when particular calls pass constant arguments.
+    private static final class Solver implements LocalSolver<KernelUniformityContext, Integer, Axes> {
+        private final IrGraph graph;
         private final IntUnaryOperator argumentAxes;
+        private Axes axes;
+        private boolean shared;
 
-        Local(IrGraph graph, IntUnaryOperator argumentAxes) {
-            super(graph);
+        private Solver(IrGraph graph, Kernel kernel, KernelUniformityContext binding) {
+            binding.validate(kernel);
+            this.graph = graph;
+            argumentAxes = binding.arguments()::getInt;
+            axes = new Axes(kernel);
+        }
+
+        private Solver(IrGraph graph, IntUnaryOperator argumentAxes, @Nullable Axes previous) {
+            this.graph = graph;
             this.argumentAxes = argumentAxes;
+            axes = previous == null ? new Axes(null) : previous;
+            shared = previous != null;
         }
 
-        @Override
-        KernelUniformityContext entry(Kernel kernel) {
-            return KernelUniformityContext.of(kernel, argumentAxes);
+        private void store(int id, int mask) {
+            if ((mask & ~ALL_AXES) != 0) throw new IllegalArgumentException("Invalid axis mask " + mask);
+            if (shared) {
+                axes = axes.copy();
+                shared = false;
+            }
+            final int index = axes.index(id);
+            axes.x.set(index, (mask & AXIS_X) != 0);
+            axes.y.set(index, (mask & AXIS_Y) != 0);
+            axes.z.set(index, (mask & AXIS_Z) != 0);
         }
 
-        @Override
-        Axes allocate(Kernel kernel, KernelUniformityContext binding) {
-            return new Axes(kernel);
-        }
-
-        @Override
-        Integer evaluate(Axes axes, int id) {
+        private int compute(int id) {
             final var node = graph.getNode(id);
             if (node instanceof KernelArgumentNode argument) {
-                final var owner = (KernelNode) graph.getNode(IrNode.association(graph, id, 0));
-                return argument.slot() < owner.uniformArgumentCount() ? 0 : argumentAxes.applyAsInt(argument.slot());
+                if (axes.kernel == null) {
+                    final var owner = (KernelNode) graph.getNode(IrNode.association(graph, id, 0));
+                    if (argument.slot() < owner.uniformArgumentCount()) return 0;
+                }
+                return argumentAxes.applyAsInt(argument.slot());
             }
-            if (CallSite.isCall(node)) return axes.get(id);
             int result = 0;
             for (int input : graph.getValue().getOperands(id)) result |= axes.get(input);
             return result;
         }
 
         @Override
-        boolean prepareCall(Axes axes, int id) {
+        public void evaluate(int id) {
+            // Calls accumulate their mask in prepareCall and receive.
+            if (!CallSite.isCall(graph.getNode(id))) store(id, compute(id));
+        }
+
+        private boolean update(int id, boolean deleted) {
+            final int mask = deleted ? 0 : compute(id);
+            if (mask == axes.get(id)) return false;
+            store(id, mask);
+            return true;
+        }
+
+        @Override
+        public boolean prepareCall(int id) {
             final var node = graph.getNode(id);
             final var operands = graph.getValue().getOperands(id);
             int local = 0;
             for (int i = 0; i < operands.size(); i++) {
                 if (CallSite.parameterSlot(node, i) < 0) local |= axes.get(operands.getInt(i));
             }
-            axes.set(id, local);
+            store(id, local);
             return true;
         }
 
         @Override
-        KernelUniformityContext bind(Axes axes, CallSite site, Kernel target) {
+        public KernelUniformityContext bind(CallSite site, Kernel target) {
             final int id = site.invocation();
             return KernelUniformityContext.bind(target, graph.getNode(id), graph.getValue().getOperands(id), axes::get, axes.get(id));
         }
 
         @Override
-        void receive(Axes axes, CallSite site, Integer summary) {
+        public void receive(CallSite site, Integer summary) {
             final int id = site.invocation();
-            axes.set(id, axes.get(id) | summary);
+            store(id, axes.get(id) | summary);
         }
 
         @Override
-        Integer foreign(ForeignKernelStamp stamp, KernelUniformityContext binding) {
+        public Integer summary() {
+            final Kernel kernel = axes.kernel;
+            if (kernel == null) throw new IllegalStateException("A graph query has no kernel summary");
+            if (!kernel.declaration().isForeign()) return axes.get(kernel.root());
             int result = 0;
-            for (int mask : binding.arguments()) result |= mask;
+            for (int slot = 0; slot < kernel.declaration().parameterTypes().size(); slot++) {
+                result |= argumentAxes.applyAsInt(slot);
+            }
             return result;
+        }
+
+        @Override
+        public Axes snapshot() {
+            shared = true;
+            return axes;
         }
     }
 
@@ -174,8 +207,12 @@ public final class UniformityAnalysis implements Analysis<UniformityAnalysis> {
         return build(context.getIrGraph(), context.analyses()::kernelDependencies);
     }
 
+    static InterproceduralDriver<KernelUniformityContext, Integer, Axes> driver(IrGraph graph, KernelDependencyAnalysis dependencies) {
+        return new InterproceduralDriver<>(graph, dependencies, (kernel, key) -> new Solver(graph, kernel, key));
+    }
+
     private static Axes generic(IrGraph graph, KernelDependencyAnalysis dependencies, IntUnaryOperator binding, int root) {
-        return new InterproceduralDriver<>(dependencies, new Local(graph, binding)).solveGraph(new Axes(null), root);
+        return driver(graph, dependencies).solveGraph(new Solver(graph, binding, null), root);
     }
 
     private static UniformityAnalysis build(IrGraph graph, Supplier<KernelDependencyAnalysis> dependencies) {
@@ -225,8 +262,7 @@ public final class UniformityAnalysis implements Analysis<UniformityAnalysis> {
     public @Nullable UniformityAnalysis update(GraphContext context, AnalysisChanges changes) {
         final BitSet pending = changes.copyDirtyNodes();
         final BitSet visited = new BitSet();
-        final var analysis = new Local(graph, UniformityAnalysis::defaultAxes);
-        Axes next = axes;
+        final var solver = new Solver(graph, UniformityAnalysis::defaultAxes, axes);
         while (!pending.isEmpty()) {
             for (int id = pending.nextSetBit(0); id >= 0; id = pending.nextSetBit(id + 1)) {
                 pending.clear(id);
@@ -238,19 +274,13 @@ public final class UniformityAnalysis implements Analysis<UniformityAnalysis> {
                         if (AssociationKind.propagatesSummary(graph, owner, usage)) return null;
                     }
                 }
-                final int mask = node == null ? 0 : analysis.evaluate(next, id);
-                if (mask != next.get(id)) {
-                    if (next == axes) next = axes.copy();
-                    next.set(id, mask);
-                } else if (visited.get(id)) {
-                    continue;
-                }
+                if (!solver.update(id, node == null) && visited.get(id)) continue;
                 visited.set(id);
                 if (node != null) {
                     for (int usage : graph.getValue().getUsages(id)) pending.set(usage);
                 }
             }
         }
-        return new UniformityAnalysis(graph, dependencies, next);
+        return new UniformityAnalysis(graph, dependencies, solver.snapshot());
     }
 }

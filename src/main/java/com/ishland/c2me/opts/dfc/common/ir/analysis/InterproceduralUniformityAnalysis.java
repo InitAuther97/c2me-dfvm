@@ -26,9 +26,9 @@ public final class InterproceduralUniformityAnalysis
 
     /// Supply an explicit binding to solve one launch independently of the manager.
     public static InterproceduralUniformityAnalysis build(GraphContext context, @Nullable KernelUniformityContext entry) {
-        final var local = new UniformityAnalysis.Local(context.getIrGraph(), UniformityAnalysis::defaultAxes);
-        return new InterproceduralUniformityAnalysis(new InterproceduralDriver<>(context.analyses().kernelDependencies(), local)
-                .solve(entry, Result::new));
+        final var driver = UniformityAnalysis.driver(context.getIrGraph(), context.analyses().kernelDependencies());
+        return new InterproceduralUniformityAnalysis(driver.solve(entry, kernel ->
+                KernelUniformityContext.of(kernel, UniformityAnalysis::defaultAxes), Result::new));
     }
 
     @Override

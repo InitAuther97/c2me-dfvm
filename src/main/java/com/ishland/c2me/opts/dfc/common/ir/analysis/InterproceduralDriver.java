@@ -1,5 +1,6 @@
 package com.ishland.c2me.opts.dfc.common.ir.analysis;
 
+import com.ishland.c2me.opts.dfc.common.ir.analysis.InterproceduralAnalysis.Context;
 import com.ishland.c2me.opts.dfc.common.ir.analysis.InterproceduralAnalysis.Snapshot;
 import com.ishland.c2me.opts.dfc.common.ir.analysis.KernelDependencyAnalysis.CallSite;
 import com.ishland.c2me.opts.dfc.common.ir.analysis.KernelDependencyAnalysis.Kernel;
@@ -19,35 +20,37 @@ import java.util.HashMap;
 import java.util.List;
 import java.util.Map;
 import java.util.Objects;
+import java.util.function.BiFunction;
 import java.util.function.Consumer;
+import java.util.function.Function;
 
-/// Schedule a forward local analysis over the HIR call DAG. One analysis
-/// supplies the transfer rules for all tasks. Each task owns its facts.
-final class InterproceduralDriver<K extends LocalAnalysis.Binding<S>, S, F extends LocalAnalysis.Facts<S>> {
+/// One task per distinct input binding. Tasks own the worklists and
+/// dependency counts. Each solver owns its analysis state.
+final class InterproceduralDriver<K extends Context<K>, S, R> {
     @FunctionalInterface
-    interface Publisher<K, S, F, R> {
-        R snapshot(Kernel kernel, K key, F facts, S summary, Map<CallSite, K> callees);
+    interface Publisher<K, S, R, T> {
+        T publish(Kernel kernel, K key, R result, S summary, Map<CallSite, K> callees);
     }
 
     private final IrGraph graph;
     private final KernelDependencyAnalysis dependencies;
-    private final LocalAnalysis<K, S, F> analysis;
+    private final BiFunction<Kernel, K, LocalSolver<K, S, R>> create;
     private final Map<K, S> completed = new HashMap<>();
     private final Map<K, Task> active = new HashMap<>();
     private final ArrayDeque<Task> ready = new ArrayDeque<>();
 
-    InterproceduralDriver(KernelDependencyAnalysis dependencies, LocalAnalysis<K, S, F> analysis) {
-        this.graph = analysis.graph;
+    InterproceduralDriver(IrGraph graph, KernelDependencyAnalysis dependencies, BiFunction<Kernel, K, LocalSolver<K, S, R>> create) {
+        this.graph = graph;
         this.dependencies = dependencies;
-        this.analysis = analysis;
+        this.create = create;
     }
 
     /// A null entry requests all exported and anonymous entries.
-    <R> Snapshot<K, R> solve(@Nullable K entry, Publisher<K, S, F, R> publisher) {
+    <T> Snapshot<K, T> solve(@Nullable K entry, Function<Kernel, K> initial, Publisher<K, S, R, T> publisher) {
         final Int2ObjectMap<K> entries;
         if (entry == null) {
             entries = new Int2ObjectOpenHashMap<>(dependencies.entries().size());
-            for (int id : dependencies.entries()) entries.put(id, analysis.entry(dependencies.kernel(id)));
+            for (int id : dependencies.entries()) entries.put(id, initial.apply(dependencies.kernel(id)));
         } else {
             entries = Int2ObjectMaps.singleton(entry.descriptor(), entry);
         }
@@ -57,12 +60,12 @@ final class InterproceduralDriver<K extends LocalAnalysis.Binding<S>, S, F exten
 
     /// Verify every live expression or solve the dependencies of one root.
     /// Only the requested facts and the callee summaries need to survive.
-    F solveGraph(F facts, int root) {
-        final Task query = new Task(facts, root);
+    R solveGraph(LocalSolver<K, S, R> solver, int root) {
+        final Task query = new Task(solver, root);
         query.schedule();
         drain(null);
         if (query.outstanding != 0) throw new IllegalStateException("Unresolved graph dependencies");
-        return facts;
+        return solver.snapshot();
     }
 
     private void request(K key, Consumer<S> receive, boolean retain) {
@@ -79,8 +82,8 @@ final class InterproceduralDriver<K extends LocalAnalysis.Binding<S>, S, F exten
         task.waiting.add(receive);
     }
 
-    private <R> Map<K, R> drain(@Nullable Publisher<K, S, F, R> publisher) {
-        final Map<K, R> results = publisher == null ? Map.of() : new HashMap<>();
+    private <T> Map<K, T> drain(@Nullable Publisher<K, S, R, T> publisher) {
+        final Map<K, T> results = publisher == null ? Map.of() : new HashMap<>();
         while (!ready.isEmpty()) {
             final Task task = ready.removeFirst();
             // Stay queued while running. A synchronous cache hit can make
@@ -88,12 +91,12 @@ final class InterproceduralDriver<K extends LocalAnalysis.Binding<S>, S, F exten
             while (!task.values.isEmpty()) task.visit(task.values.popInt());
             task.queued = false;
             if (task.outstanding != 0 || task.key == null) continue;
-            final Kernel kernel = Objects.requireNonNull(task.facts.kernel);
-            final S summary = Objects.requireNonNull(analysis.summary(kernel, task.key, task.facts), "Missing kernel summary");
+            final S summary = Objects.requireNonNull(task.solver.summary(), "Missing kernel summary");
             active.remove(task.key);
             completed.put(task.key, summary);
             if (publisher != null) {
-                results.put(task.key, publisher.snapshot(kernel, task.key, task.facts, summary, task.callees));
+                results.put(task.key, publisher.publish(Objects.requireNonNull(task.kernel), task.key,
+                        task.solver.snapshot(), summary, task.callees));
             }
             for (Consumer<S> receive : task.waiting) receive.accept(summary);
         }
@@ -106,7 +109,8 @@ final class InterproceduralDriver<K extends LocalAnalysis.Binding<S>, S, F exten
 
     private final class Task {
         private final @Nullable K key;
-        private final F facts;
+        private final @Nullable Kernel kernel;
+        private final LocalSolver<K, S, R> solver;
         private final boolean retain;
         private final Map<CallSite, K> callees;
         private final List<Consumer<S>> waiting = new ArrayList<>();
@@ -116,18 +120,20 @@ final class InterproceduralDriver<K extends LocalAnalysis.Binding<S>, S, F exten
         private int outstanding;
         private boolean queued;
 
-        private Task(@NotNull K key, Kernel kernel, boolean retain) {
+        private Task(@NotNull K key, @NotNull Kernel kernel, boolean retain) {
             this.key = key;
             this.retain = retain;
-            facts = analysis.initialize(kernel, key);
+            this.kernel = kernel;
+            solver = create.apply(kernel, key);
             callees = retain && !kernel.calls().isEmpty() ? new HashMap<>() : Map.of();
             remaining = new int[kernel.nodes().size()];
             for (int id : kernel.nodes()) initialize(id);
         }
 
-        private Task(F facts, int root) {
+        private Task(LocalSolver<K, S, R> solver, int root) {
             key = null;
-            this.facts = facts;
+            kernel = null;
+            this.solver = solver;
             retain = false;
             callees = Map.of();
             remaining = new int[graph.nodes().size()];
@@ -150,7 +156,7 @@ final class InterproceduralDriver<K extends LocalAnalysis.Binding<S>, S, F exten
         }
 
         private int index(int id) {
-            return facts.kernel == null ? id : facts.kernel.index(id);
+            return kernel == null ? id : kernel.index(id);
         }
 
         private void initialize(int id) {
@@ -168,20 +174,19 @@ final class InterproceduralDriver<K extends LocalAnalysis.Binding<S>, S, F exten
             // Generic verification also sees calls outside any kernel root.
             final var targets = graph.getAssociation().getOperands(id);
             final int slots = targets.size();
-            if (!analysis.prepareCall(facts, id) || slots == 0) {
+            if (!solver.prepareCall(id) || slots == 0) {
                 publish(id);
                 return;
             }
             final int index = index(id);
             remaining[index] = slots;
-            final var kernel = facts.kernel;
             for (int slot = 0; slot < slots; slot++) {
                 final CallSite site = kernel == null ? new CallSite(-1, id, slot, targets.getInt(slot))
                         : kernel.callsAt(id).get(slot);
-                final K child = analysis.bind(facts, site, dependencies.kernel(site.callee()));
+                final K child = solver.bind(site, dependencies.kernel(site.callee()));
                 if (retain) callees.put(site, child);
                 request(child, summary -> {
-                    analysis.receive(facts, site, summary);
+                    solver.receive(site, summary);
                     if (--remaining[index] == 0) {
                         publish(id);
                         schedule();
@@ -191,7 +196,7 @@ final class InterproceduralDriver<K extends LocalAnalysis.Binding<S>, S, F exten
         }
 
         private void publish(int id) {
-            analysis.evaluateAndStore(facts, id);
+            solver.evaluate(id);
             outstanding--;
             for (int usage : graph.getValue().getUsages(id)) {
                 final int index = index(usage);

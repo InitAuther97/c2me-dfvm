@@ -3,11 +3,13 @@ package com.ishland.c2me.opts.dfc.common.ir.analysis;
 import com.ishland.c2me.opts.dfc.common.ir.analysis.KernelDependencyAnalysis.CallSite;
 import com.ishland.c2me.opts.dfc.common.ir.analysis.KernelDependencyAnalysis.Kernel;
 import com.ishland.c2me.opts.dfc.common.ir.graph.NodeIdMapping;
+import com.ishland.c2me.opts.dfc.common.ir.node.hir.kernel.KernelNode;
 import it.unimi.dsi.fastutil.ints.Int2ObjectMap;
 import it.unimi.dsi.fastutil.ints.Int2ObjectMaps;
 import it.unimi.dsi.fastutil.ints.Int2ObjectOpenHashMap;
 
 import java.util.HashMap;
+import java.util.List;
 import java.util.Map;
 
 /// Immutable results for the entry launches and all distinct bindings reached
@@ -19,6 +21,21 @@ public abstract class InterproceduralAnalysis<K extends InterproceduralAnalysis.
     public interface Context<K> {
         int descriptor();
         K remap(NodeIdMapping mapping);
+    }
+
+    /// Optional validation for contexts with one input per formal slot.
+    /// Validate unused slots too, even after their last argument node is gone.
+    public interface ArgumentContext<K> extends Context<K> {
+        List<?> arguments();
+        void validateArgument(KernelNode declaration, int slot);
+
+        default void validate(Kernel kernel) {
+            final int count = kernel.declaration().parameterTypes().size();
+            if (kernel.descriptor() != descriptor() || arguments().size() != count) {
+                throw new IllegalArgumentException("Invalid binding for kernel " + kernel.descriptor());
+            }
+            for (int slot = 0; slot < count; slot++) validateArgument(kernel.declaration(), slot);
+        }
     }
 
     /// One solved body. Repeated call sites may refer to the same context.
