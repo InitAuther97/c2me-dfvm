@@ -12,7 +12,8 @@ import java.util.function.IntUnaryOperator;
 
 /// Axis masks for the ordered parameters of a single kernel. Uniform
 /// parameters, including the packed volume, always have mask zero.
-public record KernelUniformityContext(int descriptor, IntList arguments) {
+public record KernelUniformityContext(int descriptor, IntList arguments)
+        implements InterproceduralAnalysis.Context<KernelUniformityContext> {
     public KernelUniformityContext {
         if (!(arguments instanceof IntImmutableList)) arguments = new IntImmutableList(arguments);
         for (int mask : arguments) {
@@ -48,7 +49,8 @@ public record KernelUniformityContext(int descriptor, IntList arguments) {
         return new KernelUniformityContext(target.descriptor(), new IntImmutableList(masks));
     }
 
-    KernelUniformityContext remap(NodeIdMapping mapping) {
+    @Override
+    public KernelUniformityContext remap(NodeIdMapping mapping) {
         return new KernelUniformityContext(mapping.map(descriptor), arguments);
     }
 }

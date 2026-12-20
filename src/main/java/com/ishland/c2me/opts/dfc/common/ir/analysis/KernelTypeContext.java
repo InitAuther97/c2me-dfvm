@@ -20,7 +20,8 @@ import java.util.List;
 
 /// A kernel and its input facts. Slot 0 carries the volume marker. Its
 /// component ranges participate in the cache key independently of the marker.
-public record KernelTypeContext(int descriptor, List<IrType> arguments, List<IntegerType> volume) {
+public record KernelTypeContext(int descriptor, List<IrType> arguments, List<IntegerType> volume)
+        implements InterproceduralAnalysis.Context<KernelTypeContext> {
 
     public KernelTypeContext {
         arguments = List.copyOf(arguments);
@@ -35,7 +36,8 @@ public record KernelTypeContext(int descriptor, List<IrType> arguments, List<Int
         this(descriptor, arguments, Collections.nCopies(PackedVolumeNode.COMPONENT_COUNT, IntegerType.BOT));
     }
 
-    KernelTypeContext remap(NodeIdMapping mapping) {
+    @Override
+    public KernelTypeContext remap(NodeIdMapping mapping) {
         return new KernelTypeContext(mapping.map(descriptor), arguments, volume);
     }
 
