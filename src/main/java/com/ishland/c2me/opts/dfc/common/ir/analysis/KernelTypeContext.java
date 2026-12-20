@@ -1,6 +1,7 @@
 package com.ishland.c2me.opts.dfc.common.ir.analysis;
 
 import com.ishland.c2me.opts.dfc.common.ir.analysis.KernelDependencyAnalysis.CallSite;
+import com.ishland.c2me.opts.dfc.common.ir.analysis.KernelDependencyAnalysis.Kernel;
 import com.ishland.c2me.opts.dfc.common.ir.graph.IrGraph;
 import com.ishland.c2me.opts.dfc.common.ir.graph.NodeIdMapping;
 import com.ishland.c2me.opts.dfc.common.ir.node.IrNode;
@@ -21,7 +22,7 @@ import java.util.List;
 /// A kernel and its input facts. Slot 0 carries the volume marker. Its
 /// component ranges participate in the cache key independently of the marker.
 public record KernelTypeContext(int descriptor, List<IrType> arguments, List<IntegerType> volume)
-        implements InterproceduralAnalysis.Context<KernelTypeContext> {
+        implements InterproceduralAnalysis.Context<KernelTypeContext>, LocalAnalysis.Binding<IrType> {
 
     public KernelTypeContext {
         arguments = List.copyOf(arguments);
@@ -41,12 +42,18 @@ public record KernelTypeContext(int descriptor, List<IrType> arguments, List<Int
         return new KernelTypeContext(mapping.map(descriptor), arguments, volume);
     }
 
-    static KernelTypeContext bind(IrGraph graph, TypeProvider types, CallSite site) {
+    @Override
+    public void validateArgument(KernelNode declaration, int slot) {
+        if (!declaration.parameterTypes().get(slot).isSimilar(arguments.get(slot))) {
+            throw new IllegalArgumentException("Wrong type for kernel " + descriptor + " slot " + slot);
+        }
+    }
+
+    static KernelTypeContext bind(IrGraph graph, TypeProvider types, CallSite site, Kernel target) {
         final int id = site.invocation();
         final IrNode node = graph.getNode(id);
         final var inputs = graph.getValue().getOperands(id);
-        final var target = (KernelNode) graph.getNode(site.callee());
-        final var arguments = new ArrayList<>(target.parameterTypes());
+        final var arguments = new ArrayList<>(target.declaration().parameterTypes());
         int pack = -1;
         for (int i = 0; i < inputs.size(); i++) {
             final int slot = CallSite.parameterSlot(node, i);

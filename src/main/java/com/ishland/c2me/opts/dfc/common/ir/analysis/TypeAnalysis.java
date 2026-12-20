@@ -1,12 +1,15 @@
 package com.ishland.c2me.opts.dfc.common.ir.analysis;
 
 import com.ishland.c2me.opts.dfc.common.ir.GraphContext;
+import com.ishland.c2me.opts.dfc.common.ir.analysis.KernelDependencyAnalysis.CallSite;
+import com.ishland.c2me.opts.dfc.common.ir.analysis.KernelDependencyAnalysis.Kernel;
 import com.ishland.c2me.opts.dfc.common.ir.graph.AssociationKind;
 import com.ishland.c2me.opts.dfc.common.ir.graph.IrGraph;
 import com.ishland.c2me.opts.dfc.common.ir.graph.NodeIdMapping;
 import com.ishland.c2me.opts.dfc.common.ir.node.hir.kernel.PackedVolumeNode;
-import com.ishland.c2me.opts.dfc.common.ir.node.mir.cfg.ReturnNode;
 import com.ishland.c2me.opts.dfc.common.ir.node.mir.PathSelectionNode;
+import com.ishland.c2me.opts.dfc.common.ir.node.mir.cfg.ReturnNode;
+import com.ishland.c2me.opts.dfc.common.ir.stamp.ForeignKernelStamp;
 import com.ishland.c2me.opts.dfc.common.ir.type.FormalType;
 import com.ishland.c2me.opts.dfc.common.ir.type.IrType;
 import com.ishland.c2me.opts.dfc.common.ir.type.util.TypeUtil;
@@ -21,10 +24,10 @@ import java.util.function.IntConsumer;
 /// leaves the first result and the IR untouched.
 public final class TypeAnalysis implements Analysis<TypeAnalysis>, TypeProvider {
 
-    private final IrType[] types;
+    private final TypeFacts facts;
 
-    private TypeAnalysis(IrType[] types) {
-        this.types = types;
+    private TypeAnalysis(TypeFacts facts) {
+        this.facts = facts;
     }
 
     public static TypeAnalysis build(GraphContext context) {
@@ -35,18 +38,18 @@ public final class TypeAnalysis implements Analysis<TypeAnalysis>, TypeProvider 
     public static TypeAnalysis build(GraphContext context, TypeProvider initial) {
         final Solver solver = new Solver(context, initial);
         solver.solve();
-        return new TypeAnalysis(solver.types);
+        return solver.snapshot();
     }
 
     @Override
     public IrType getType(int id) {
-        return Objects.requireNonNull(types[id], "No type for a deleted node");
+        return Objects.requireNonNull(facts.getType(id), "No type for a deleted node");
     }
 
     @Override
     public TypeAnalysis remap(NodeIdMapping mapping) {
-        final var compact = mapping.remap(types, IrType[]::new);
-        return compact == types ? this : new TypeAnalysis(compact);
+        final var compact = mapping.remap(facts.values, IrType[]::new);
+        return compact == facts.values ? this : new TypeAnalysis(new TypeFacts(compact));
     }
 
     @Override
@@ -73,74 +76,115 @@ public final class TypeAnalysis implements Analysis<TypeAnalysis>, TypeProvider 
         return solver.snapshot();
     }
 
-    /// The graph worklist and the HIR driver share the same transfer. A typed
-    /// operation can run before a generic producer has resolved its numeric
-    /// kind. Phis must still meet a known input with an unresolved back edge.
-    static @Nullable IrType transfer(GraphContext context, TypeProvider types, int id) {
-        final IrGraph graph = context.getIrGraph();
-        final var node = graph.getNode(id);
-        if (!(node instanceof PathSelectionNode) && hasUnknownOperand(graph, types, id)) return node.initialType();
-        return node.compute(graph, id, types, context);
-    }
+    /// The graph worklist and the HIR driver use the same transfer rules.
+    static final class Local extends LocalAnalysis<KernelTypeContext, IrType, TypeFacts> {
+        private final GraphContext context;
+        private final @Nullable AnalysisChanges changes;
 
-    static boolean hasUnknownOperand(IrGraph graph, TypeProvider types, int id) {
-        for (int input : graph.getValue().getOperands(id)) {
-            if (TypeUtil.getValueType(types, input) == FormalType.TOP) return true;
+        Local(GraphContext context, @Nullable AnalysisChanges changes) {
+            super(context.getIrGraph());
+            this.context = context;
+            this.changes = changes;
         }
-        return false;
+
+        @Override
+        KernelTypeContext entry(Kernel kernel) {
+            return new KernelTypeContext(kernel.descriptor(), kernel.declaration().parameterTypes());
+        }
+
+        @Override
+        TypeFacts allocate(Kernel kernel, KernelTypeContext binding) {
+            return new TypeFacts(kernel, binding);
+        }
+
+        @Override
+        IrType evaluate(TypeFacts facts, int id) {
+            final var node = graph.getNode(id);
+            // A phi can meet a known input with an unresolved back edge.
+            if (!(node instanceof PathSelectionNode) && hasUnknownOperand(facts, id)) return node.initialType();
+            final IrType next = node.compute(graph, id, facts, context);
+            if (next != null) return next;
+            // Replaced declarations must discard the previous node's seed.
+            final IrType seed = changes != null && changes.wasReplaced(id) ? null : facts.get(id);
+            return seed != null ? seed : node.initialType();
+        }
+
+        private boolean hasUnknownOperand(TypeFacts facts, int id) {
+            for (int input : graph.getValue().getOperands(id)) {
+                if (TypeUtil.getValueType(facts, input) == FormalType.TOP) return true;
+            }
+            return false;
+        }
+
+        @Override
+        boolean prepareCall(TypeFacts facts, int id) {
+            return !hasUnknownOperand(facts, id);
+        }
+
+        @Override
+        KernelTypeContext bind(TypeFacts facts, CallSite site, Kernel target) {
+            return KernelTypeContext.bind(graph, facts, site, target);
+        }
+
+        @Override
+        void receive(TypeFacts facts, CallSite site, IrType summary) {
+            facts.receive(site, summary);
+        }
+
+        @Override
+        IrType foreign(ForeignKernelStamp stamp, KernelTypeContext binding) {
+            return stamp.computeType(binding.arguments()::get);
+        }
     }
 
     /// Working state for one solve or canonicalization run. Reuse the graph's
     /// usage lists, supplementing them with the implicit dependencies below.
     public static final class Solver implements TypeProvider {
-        private final GraphContext context;
+        private final Local analysis;
         private final IrGraph graph;
-        private IrType[] types;
+        private TypeFacts facts;
         private TypeAnalysis shared;
-        private final @Nullable AnalysisChanges changes;
         private final BitSet pending = new BitSet();
         private int initialized;
 
         /// Share the previous table until the first changed fact.
         Solver(GraphContext context, TypeAnalysis established, @Nullable AnalysisChanges changes) {
-            this.context = context;
-            this.graph = context.getIrGraph();
-            this.changes = changes;
+            analysis = new Local(context, changes);
+            graph = analysis.graph;
             shared = established;
-            types = established.types;
-            initialized = types.length;
+            facts = established.facts;
+            initialized = facts.values.length;
         }
 
         private Solver(GraphContext context, TypeProvider initial) {
-            this.context = context;
-            this.graph = context.getIrGraph();
-            changes = null;
+            analysis = new Local(context, null);
+            graph = analysis.graph;
             initialized = graph.nodes().size();
-            types = new IrType[initialized];
+            facts = new TypeFacts(new IrType[initialized]);
             for (int id = 0; id < initialized; id++) {
                 if (graph.getNode(id) == null) continue;
-                types[id] = Objects.requireNonNull(initial.getType(id), "Missing type seed");
+                facts.values[id] = Objects.requireNonNull(initial.getType(id), "Missing type seed");
                 pending.set(id);
             }
         }
 
         @Override
         public IrType getType(int id) {
-            return types[id];
+            return facts.getType(id);
         }
 
         private IrType[] writableTypes() {
             if (shared != null) {
-                types = types.clone();
+                facts = new TypeFacts(facts.values.clone());
                 shared = null;
             }
-            return types;
+            return facts.values;
         }
 
         private TypeAnalysis snapshot() {
             if (shared == null) {
-                if (types.length != initialized) types = Arrays.copyOf(types, initialized);
-                shared = new TypeAnalysis(types);
+                if (facts.values.length != initialized) facts = new TypeFacts(Arrays.copyOf(facts.values, initialized));
+                shared = new TypeAnalysis(facts);
             }
             return shared;
         }
@@ -149,8 +193,8 @@ public final class TypeAnalysis implements Analysis<TypeAnalysis>, TypeProvider 
         /// still follow that prefix and will be initialized by the next solve.
         void remap(NodeIdMapping mapping) {
             shared = snapshot().remap(mapping);
-            types = shared.types;
-            initialized = types.length;
+            facts = shared.facts;
+            initialized = facts.values.length;
             mapping.remapInPlace(pending);
         }
 
@@ -168,16 +212,16 @@ public final class TypeAnalysis implements Analysis<TypeAnalysis>, TypeProvider 
 
         private void initializeNewNodes() {
             final int size = graph.nodes().size();
-            if (size > types.length) {
-                final int capacity = Math.max(size, types.length + (types.length >> 1));
-                types = Arrays.copyOf(types, capacity);
+            if (size > facts.values.length) {
+                final int capacity = Math.max(size, facts.values.length + (facts.values.length >> 1));
+                facts = new TypeFacts(Arrays.copyOf(facts.values, capacity));
                 shared = null;
             }
             while (initialized < size) {
                 final int id = initialized++;
                 final var node = graph.getNode(id);
                 if (node != null) {
-                    types[id] = node.initialType();
+                    facts.values[id] = node.initialType();
                     pending.set(id);
                 }
             }
@@ -194,21 +238,14 @@ public final class TypeAnalysis implements Analysis<TypeAnalysis>, TypeProvider 
             while (!pending.isEmpty()) {
                 for (int id = pending.nextSetBit(0); id >= 0; id = pending.nextSetBit(id + 1)) {
                     pending.clear(id);
-                    final var node = graph.getNode(id);
-                    if (node == null) continue;
-                    final IrType next = transfer(context, this, id);
-                    if (next != null) setType(id, next, changed);
-                    else if (changes != null && changes.wasReplaced(id)) {
-                        // A replacement literal or argument supplies its type
-                        // by declaration, independently of the previous fact.
-                        setType(id, node.initialType(), changed);
-                    }
+                    if (graph.getNode(id) == null) continue;
+                    setType(id, analysis.evaluate(facts, id), changed);
                 }
             }
         }
 
         private void setType(int id, IrType next, @Nullable IntConsumer changed) {
-            if (next.equals(types[id])) return;
+            if (next.equals(facts.getType(id))) return;
             writableTypes()[id] = next;
             for (int usage : graph.getValue().getUsages(id)) enqueue(usage);
             for (int usage : graph.getMemory().getUsages(id)) enqueue(usage);

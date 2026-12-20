@@ -5,6 +5,7 @@ import com.ishland.c2me.opts.dfc.common.ir.analysis.KernelDependencyAnalysis.Ker
 import com.ishland.c2me.opts.dfc.common.ir.graph.NodeIdMapping;
 import com.ishland.c2me.opts.dfc.common.ir.node.IrNode;
 import com.ishland.c2me.opts.dfc.common.ir.node.hir.kernel.FindFirstNode;
+import com.ishland.c2me.opts.dfc.common.ir.node.hir.kernel.KernelNode;
 import it.unimi.dsi.fastutil.ints.IntImmutableList;
 import it.unimi.dsi.fastutil.ints.IntList;
 
@@ -13,7 +14,7 @@ import java.util.function.IntUnaryOperator;
 /// Axis masks for the ordered parameters of a single kernel. Uniform
 /// parameters, including the packed volume, always have mask zero.
 public record KernelUniformityContext(int descriptor, IntList arguments)
-        implements InterproceduralAnalysis.Context<KernelUniformityContext> {
+        implements InterproceduralAnalysis.Context<KernelUniformityContext>, LocalAnalysis.Binding<Integer> {
     public KernelUniformityContext {
         if (!(arguments instanceof IntImmutableList)) arguments = new IntImmutableList(arguments);
         for (int mask : arguments) {
@@ -28,6 +29,13 @@ public record KernelUniformityContext(int descriptor, IntList arguments)
             masks[slot] = argumentAxes.applyAsInt(slot);
         }
         return new KernelUniformityContext(kernel.descriptor(), new IntImmutableList(masks));
+    }
+
+    @Override
+    public void validateArgument(KernelNode declaration, int slot) {
+        if (slot < declaration.uniformArgumentCount() && arguments.getInt(slot) != 0) {
+            throw new IllegalArgumentException("Varying uniform argument " + slot);
+        }
     }
 
     static KernelUniformityContext bind(Kernel target, IrNode operation, IntList operands, IntUnaryOperator axes, int localAxes) {

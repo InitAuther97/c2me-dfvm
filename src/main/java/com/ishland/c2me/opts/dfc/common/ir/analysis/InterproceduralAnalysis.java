@@ -41,12 +41,6 @@ public abstract class InterproceduralAnalysis<K extends InterproceduralAnalysis.
             return callees;
         }
 
-        final int index(int id) {
-            final int index = kernel.index(id);
-            if (index < 0) throw new IllegalArgumentException("Node " + id + " is outside kernel " + kernel.descriptor());
-            return index;
-        }
-
         /// Dense local indices survive compression. Translate any extra graph
         /// IDs held by this analysis and reuse the remaining local storage.
         abstract R remap(NodeIdMapping mapping, Kernel kernel, K context, Map<CallSite, K> callees);

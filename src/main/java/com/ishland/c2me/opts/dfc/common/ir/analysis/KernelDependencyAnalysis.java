@@ -23,6 +23,7 @@ import org.jetbrains.annotations.Nullable;
 
 import java.util.ArrayList;
 import java.util.List;
+import java.util.Objects;
 
 /// Call DAG of a complete HIR graph. Each reachable invocation belongs to
 /// its caller's body. A shared expression can belong to several bodies.
@@ -61,7 +62,11 @@ public final class KernelDependencyAnalysis implements Analysis<KernelDependency
         private final IntList nodes;
         private final Int2IntOpenHashMap indices;
         private final List<CallSite> calls;
-        private final Int2ObjectOpenHashMap<List<CallSite>> sites = new Int2ObjectOpenHashMap<>();
+        private final Int2ObjectOpenHashMap<CallRange> sites = new Int2ObjectOpenHashMap<>();
+
+        /// Slots for one invocation are contiguous in the kernel's call list.
+        private record CallRange(int first, List<CallSite> slots) {
+        }
 
         private Kernel(int descriptor, KernelNode declaration, int group, int root,
                        List<IntList> arguments, IntList nodes, List<CallSite> calls) {
@@ -75,10 +80,13 @@ public final class KernelDependencyAnalysis implements Analysis<KernelDependency
             indices = new Int2IntOpenHashMap(nodes.size());
             indices.defaultReturnValue(-1);
             for (int i = 0; i < nodes.size(); i++) indices.put(nodes.getInt(i), i);
-            for (CallSite call : calls) {
-                sites.computeIfAbsent(call.invocation(), ignored -> new ArrayList<>()).add(call);
+            for (int first = 0; first < calls.size();) {
+                final int id = calls.get(first).invocation();
+                int end = first + 1;
+                while (end < calls.size() && calls.get(end).invocation() == id) end++;
+                sites.put(id, new CallRange(first, calls.subList(first, end)));
+                first = end;
             }
-            freezeSites(sites);
         }
 
         public int descriptor() {
@@ -117,17 +125,26 @@ public final class KernelDependencyAnalysis implements Analysis<KernelDependency
             return indices.get(id);
         }
 
+        int checkedIndex(int id) {
+            final int index = index(id);
+            if (index < 0) throw new IllegalArgumentException("Node " + id + " is outside kernel " + descriptor);
+            return index;
+        }
+
         public List<CallSite> calls() {
             return calls;
         }
 
         public List<CallSite> callsAt(int invocation) {
-            return sites.getOrDefault(invocation, List.of());
+            final CallRange range = sites.get(invocation);
+            return range == null ? List.of() : range.slots();
         }
 
-        /// A selection can have many branch slots but only one invocation ID.
-        int invocationCount() {
-            return sites.size();
+        /// Stable across compression, including repeated targets of a selection.
+        int callIndex(int invocation, int slot) {
+            final CallRange range = sites.get(invocation);
+            if (range == null) throw new IllegalArgumentException("Unknown invocation " + invocation);
+            return range.first() + Objects.checkIndex(slot, range.slots().size());
         }
 
         Kernel remap(NodeIdMapping mapping) {
