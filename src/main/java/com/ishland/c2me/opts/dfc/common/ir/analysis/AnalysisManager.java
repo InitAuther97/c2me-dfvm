@@ -139,12 +139,9 @@ public final class AnalysisManager {
         return getOrCompute(UniformityAnalysis.class, UniformityAnalysis::build);
     }
 
-    public KernelDependencyAnalysis kernelDependencies() {
-        return getOrCompute(KernelDependencyAnalysis.class, KernelDependencyAnalysis::build);
-    }
-
-    public InterproceduralTypeAnalysis interproceduralTypes() {
-        return getOrCompute(InterproceduralTypeAnalysis.class, InterproceduralTypeAnalysis::build);
+    /// One HIR call graph and its lazily populated binding caches.
+    public IPOManager ipo() {
+        return getOrCompute(IPOManager.class, IPOManager::new);
     }
 
     public <T extends CFGAccess> T cfg(int programIndex, CFGAccess.Status<T> status) {

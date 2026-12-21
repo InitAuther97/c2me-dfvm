@@ -67,7 +67,7 @@ final class DensityFunctionRangeReport {
         for (int root : graph.getAssociation().getUsages(context.getProgramStart())) {
             if (graph.getNode(root) instanceof KernelRootNode) {
                 final int entry = KernelRootNode.descriptor(graph, root);
-                return context.analyses().interproceduralTypes().entry(entry).summary();
+                return context.analyses().ipo().types().entry(entry).summary();
             }
         }
         throw new IllegalStateException("Missing root kernel for density function");

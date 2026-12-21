@@ -28,6 +28,7 @@ public final class KernelTypes implements TypeProvider {
 
     @Override
     public IntegerType volumeComponent(int component) {
+        kernel.checkCurrent();
         return volume.get(component);
     }
 

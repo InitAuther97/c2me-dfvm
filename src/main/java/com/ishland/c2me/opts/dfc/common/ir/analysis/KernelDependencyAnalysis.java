@@ -21,12 +21,10 @@ import java.util.ArrayList;
 import java.util.Collections;
 import java.util.List;
 import java.util.Objects;
-import java.util.Set;
-import java.util.WeakHashMap;
 
 /// Call DAG of a complete HIR graph. Each reachable invocation belongs to
 /// its caller's body. A shared expression can belong to several bodies.
-public final class KernelDependencyAnalysis implements Analysis<KernelDependencyAnalysis> {
+public final class KernelDependencyAnalysis {
 
     /// The association slot distinguishes repeated references to one callee.
     public record CallSite(int caller, int invocation, int slot, int callee) {
@@ -46,7 +44,11 @@ public final class KernelDependencyAnalysis implements Analysis<KernelDependency
         }
     }
 
-    public static final class Kernel {
+    public final class Kernel {
+        void checkCurrent() {
+            KernelDependencyAnalysis.this.checkCurrent();
+        }
+
         private int descriptor;
         private final KernelNode declaration;
         private int group;
@@ -93,34 +95,41 @@ public final class KernelDependencyAnalysis implements Analysis<KernelDependency
         }
 
         public int descriptor() {
+            checkCurrent();
             return descriptor;
         }
 
         public KernelNode declaration() {
+            checkCurrent();
             return declaration;
         }
 
         public int group() {
+            checkCurrent();
             return group;
         }
 
         /// Foreign kernels have no body and return -1.
         public int root() {
+            checkCurrent();
             return root;
         }
 
         /// An unused slot can be absent after DCE or duplicated before GVN.
         public IntList arguments(int slot) {
+            checkCurrent();
             return IntLists.unmodifiable(arguments.get(slot));
         }
 
         /// Local definitions precede their users. Includes owned arguments
         /// even if the result does not use them.
         public IntList nodes() {
+            checkCurrent();
             return nodeView;
         }
 
         public boolean contains(int id) {
+            checkCurrent();
             return indices.containsKey(id);
         }
 
@@ -129,16 +138,19 @@ public final class KernelDependencyAnalysis implements Analysis<KernelDependency
         }
 
         int checkedIndex(int id) {
+            checkCurrent();
             final int index = index(id);
             if (index < 0) throw new IllegalArgumentException("Node " + id + " is outside kernel " + descriptor);
             return index;
         }
 
         public List<CallSite> calls() {
+            checkCurrent();
             return callView;
         }
 
         public List<CallSite> callsAt(int invocation) {
+            checkCurrent();
             final CallRange range = sites.get(invocation);
             return range == null ? List.of() : range.slots();
         }
@@ -163,18 +175,23 @@ public final class KernelDependencyAnalysis implements Analysis<KernelDependency
         }
     }
 
-    private final Int2ObjectOpenHashMap<Kernel> kernels;
+    private final IrGraph graph;
+    private int revision;
+    private final Int2ObjectOpenHashMap<Kernel> kernels = new Int2ObjectOpenHashMap<>();
     private final Int2ObjectOpenHashMap<List<CallSite>> callers = new Int2ObjectOpenHashMap<>();
-    private final IntArrayList descriptors;
+    private final IntArrayList descriptors = new IntArrayList();
     private final IntArrayList order;
     private final IntArrayList entries = new IntArrayList();
-    // Explicit driver sessions can publish results outside the manager's
-    // cache. Keep their indices in sync without extending their lifetimes.
-    private final Set<InterproceduralAnalysis<?, ?, ?>> dependents = Collections.newSetFromMap(new WeakHashMap<>());
 
-    private KernelDependencyAnalysis(Int2ObjectOpenHashMap<Kernel> kernels, IntArrayList descriptors) {
-        this.descriptors = descriptors;
-        this.kernels = kernels;
+    private KernelDependencyAnalysis(IrGraph graph) {
+        if (graph.countPrograms() != 0) throw new IllegalArgumentException("Kernel analysis requires HIR");
+        this.graph = graph;
+        revision = graph.modCount();
+        for (int id = 0; id < graph.nodes().size(); id++) {
+            if (!(graph.getNode(id) instanceof KernelNode declaration)) continue;
+            descriptors.add(id);
+            kernels.put(id, collect(id, declaration));
+        }
         for (int id : descriptors) {
             for (CallSite site : kernel(id).calls()) {
                 callers.computeIfAbsent(site.callee(), ignored -> new ArrayList<>()).add(site);
@@ -187,27 +204,15 @@ public final class KernelDependencyAnalysis implements Analysis<KernelDependency
         order = topologicalOrder(descriptors);
     }
 
-    void track(InterproceduralAnalysis<?, ?, ?> result) {
-        dependents.add(result);
+    void checkCurrent() {
+        if (revision != graph.modCount()) throw new IllegalStateException("Stale HIR call graph");
     }
 
     public static KernelDependencyAnalysis build(GraphContext context) {
-        return build(context.getIrGraph());
+        return new KernelDependencyAnalysis(context.getIrGraph());
     }
 
-    static KernelDependencyAnalysis build(IrGraph graph) {
-        if (graph.countPrograms() != 0) throw new IllegalArgumentException("Kernel analysis requires HIR");
-        final var kernels = new Int2ObjectOpenHashMap<Kernel>();
-        final var descriptors = new IntArrayList();
-        for (int id = 0; id < graph.nodes().size(); id++) {
-            if (!(graph.getNode(id) instanceof KernelNode declaration)) continue;
-            descriptors.add(id);
-            kernels.put(id, collect(graph, id, declaration));
-        }
-        return new KernelDependencyAnalysis(kernels, descriptors);
-    }
-
-    private static Kernel collect(IrGraph graph, int descriptor, KernelNode declaration) {
+    private Kernel collect(int descriptor, KernelNode declaration) {
         final int group = IrNode.association(graph, descriptor, KernelNode.GROUP_SLOT);
         final int root = declaration.isForeign() ? -1 : IrNode.association(graph, descriptor, KernelNode.RESULT_SLOT);
         final var formals = new ArrayList<IntArrayList>();
@@ -258,34 +263,32 @@ public final class KernelDependencyAnalysis implements Analysis<KernelDependency
     }
 
     public Kernel kernel(int descriptor) {
+        checkCurrent();
         final Kernel kernel = kernels.get(descriptor);
         if (kernel == null) throw new IllegalArgumentException("Unknown kernel " + descriptor);
         return kernel;
     }
 
     public List<CallSite> callers(int descriptor) {
+        checkCurrent();
         final var sites = callers.get(descriptor);
         return sites == null ? List.of() : Collections.unmodifiableList(sites);
     }
 
     /// Exported bodies and anonymous bodies without incoming calls.
     public IntList entries() {
+        checkCurrent();
         return IntLists.unmodifiable(entries);
     }
 
     /// Iterate backwards to visit callees first.
     public IntList callerFirst() {
+        checkCurrent();
         return IntLists.unmodifiable(order);
     }
 
-    @Override
-    public boolean invalidatedBy(AnalysisChanges changes) {
-        return changes.edited;
-    }
-
-    @Override
-    public void remap(NodeIdMapping mapping) {
-        if (!mapping.markRemapped(this)) return;
+    void remap(NodeIdMapping mapping) {
+        revision = graph.modCount();
         // Descriptors are in ascending ID order. No translated key can
         // displace a kernel that has yet to be visited.
         for (int old : descriptors) {
@@ -306,7 +309,6 @@ public final class KernelDependencyAnalysis implements Analysis<KernelDependency
                 incoming.set(i, translatedSite(mapping, incoming.get(i)));
             }
         }
-        for (var result : dependents) result.remapContexts(mapping);
     }
 
     /// Reuse the translated site in reverse edges and binding maps.
