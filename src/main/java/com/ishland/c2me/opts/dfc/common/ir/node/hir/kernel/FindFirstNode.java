@@ -5,7 +5,6 @@ import com.ishland.c2me.opts.dfc.common.ir.analysis.TypeProvider;
 import com.ishland.c2me.opts.dfc.common.ir.export.GraphBuilder;
 import com.ishland.c2me.opts.dfc.common.ir.graph.IrGraph;
 import com.ishland.c2me.opts.dfc.common.ir.node.IrNode;
-import com.ishland.c2me.opts.dfc.common.ir.node.hir.HIRNode;
 import com.ishland.c2me.opts.dfc.common.ir.phase.scalar.Canonicalizer;
 import com.ishland.c2me.opts.dfc.common.ir.type.IrType;
 import com.ishland.c2me.opts.dfc.common.ir.type.mir.IntegerType;
@@ -28,7 +27,7 @@ import com.ishland.c2me.opts.dfc.common.ir.type.util.TypeUtil;
 ///
 /// Each probe passes `[volume, offsetX, offsetY, offsetZ, captures...]` to the
 /// predicate. The probe coordinate is inserted in the scan axis's offset slot.
-public enum FindFirstNode implements HIRNode {
+public enum FindFirstNode implements KernelCallNode {
 
     SCAN_X, SCAN_Y, SCAN_Z;
 
@@ -38,6 +37,16 @@ public enum FindFirstNode implements HIRNode {
     public static final int TOP_SLOT = 3;
     public static final int FIRST_OFFSET_SLOT = 4;
     public static final int FIRST_CAPTURE_SLOT = 6;
+
+    /// The scan bounds and step contribute directly. The synthesized probe
+    /// can inherit those dependencies and introduces no further outer axis.
+    @Override
+    public int parameterSlot(int operand) {
+        if (operand == VOLUME_SLOT) return 0;
+        if (operand < FIRST_OFFSET_SLOT) return -1;
+        final int offset = operand - FIRST_OFFSET_SLOT;
+        return offset < ordinal() ? offset + 1 : offset + 2;
+    }
 
     @Override
     public void lowerToMid(IrGraph graph, int id, Canonicalizer canonicalizer) {

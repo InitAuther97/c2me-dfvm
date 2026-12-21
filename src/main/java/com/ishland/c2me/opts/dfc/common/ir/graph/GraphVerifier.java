@@ -5,6 +5,7 @@ import com.ishland.c2me.opts.dfc.common.ir.LongUtil;
 import com.ishland.c2me.opts.dfc.common.ir.analysis.TypeProvider;
 import com.ishland.c2me.opts.dfc.common.ir.analysis.UniformityAnalysis;
 import com.ishland.c2me.opts.dfc.common.ir.graph.cfg.CFGAccess;
+import com.ishland.c2me.opts.dfc.common.ir.graph.value.GraphUtil;
 import com.ishland.c2me.opts.dfc.common.ir.node.IrNode;
 import com.ishland.c2me.opts.dfc.common.ir.node.hir.HIRNode;
 import com.ishland.c2me.opts.dfc.common.ir.node.hir.CacheNode;
@@ -245,8 +246,7 @@ public final class GraphVerifier {
                 verifyDescriptor(graph, id, descriptor);
             }
         }
-        verifyHirDag(graph);
-        // The call index used by uniformity assumes valid argument ownership.
+        check(GraphUtil.visitHirInOrder(graph, _ -> {}), "HIR value and call summary dependencies must form a DAG");
         for (int root : links.getUsages(start)) {
             verifyKernelBody(graph, root, KernelRootNode.descriptor(graph, root));
         }
@@ -479,33 +479,6 @@ public final class GraphVerifier {
             check(type == FormalType.TOP || type instanceof FloatType,
                     "SplineNode %d operand %d must be f32, got %s", id, slot, type);
         }
-    }
-
-    /// Include result and call summaries to detect recursive HIR calls.
-    /// Ownership would introduce a false cycle through every used argument.
-    private static void verifyHirDag(IrGraph graph) {
-        final int[] remaining = new int[graph.nodes().size()];
-        final IntArrayList ready = new IntArrayList();
-        for (int id = 0; id < remaining.length; id++) {
-            if (graph.getNode(id) == null) continue;
-            remaining[id] = graph.getValue().getOperands(id).size();
-            for (int input : graph.getAssociation().getOperands(id)) {
-                if (AssociationKind.propagatesSummary(graph, input, id)) remaining[id]++;
-            }
-            if (remaining[id] == 0) ready.add(id);
-        }
-        int processed = 0;
-        while (!ready.isEmpty()) {
-            final int id = ready.popInt();
-            processed++;
-            for (int usage : graph.getValue().getUsages(id)) {
-                if (--remaining[usage] == 0) ready.add(usage);
-            }
-            for (int usage : graph.getAssociation().getUsages(id)) {
-                if (AssociationKind.propagatesSummary(graph, id, usage) && --remaining[usage] == 0) ready.add(usage);
-            }
-        }
-        check(processed == graph.size(), "HIR value and call summary dependencies must form a DAG");
     }
 
     /// Walk the local value DAG. Inspect branch groups without entering any callee.

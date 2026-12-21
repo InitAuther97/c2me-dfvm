@@ -11,11 +11,7 @@ final class CFGAnalysis implements Analysis<CFGAnalysis> {
     private final CFGAccess[] programs;
 
     CFGAnalysis(GraphContext context) {
-        this(new CFGAccess[context.getIrGraph().countPrograms()]);
-    }
-
-    private CFGAnalysis(CFGAccess[] programs) {
-        this.programs = programs;
+        programs = new CFGAccess[context.getIrGraph().countPrograms()];
     }
 
     <T extends CFGAccess> T get(IrGraph graph, int programIndex, CFGAccess.Status<T> status) {
@@ -27,16 +23,10 @@ final class CFGAnalysis implements Analysis<CFGAnalysis> {
     }
 
     @Override
-    public CFGAnalysis remap(NodeIdMapping mapping) {
-        CFGAccess[] compact = programs;
-        for (int i = 0; i < programs.length; i++) {
-            if (programs[i] == null) continue;
-            final var mapped = programs[i].remap(mapping);
-            if (mapped == programs[i]) continue;
-            if (compact == programs) compact = programs.clone();
-            compact[i] = mapped;
+    public void remap(NodeIdMapping mapping) {
+        for (CFGAccess program : programs) {
+            if (program != null) program.remap(mapping);
         }
-        return compact == programs ? this : new CFGAnalysis(compact);
     }
 
     @Override

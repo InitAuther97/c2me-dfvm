@@ -5,7 +5,6 @@ import com.ishland.c2me.opts.dfc.common.ir.analysis.TypeProvider;
 import com.ishland.c2me.opts.dfc.common.ir.export.GraphBuilder;
 import com.ishland.c2me.opts.dfc.common.ir.graph.IrGraph;
 import com.ishland.c2me.opts.dfc.common.ir.node.IrNode;
-import com.ishland.c2me.opts.dfc.common.ir.node.hir.HIRNode;
 import com.ishland.c2me.opts.dfc.common.ir.node.hir.value.LerpNode;
 import com.ishland.c2me.opts.dfc.common.ir.phase.scalar.Canonicalizer;
 import com.ishland.c2me.opts.dfc.common.ir.type.IrType;
@@ -15,7 +14,7 @@ import com.ishland.c2me.opts.dfc.common.ir.type.mir.FloatType;
 /// [packed child volume, block X, block Y, block Z]. The block position is
 /// absolute. Keep one call site through scheduling. All eight corners
 /// read the same child fill at offsets relative to its origin.
-public record InterpolatedNode(int cellSizeXz, int cellSizeY) implements HIRNode {
+public record InterpolatedNode(int cellSizeXz, int cellSizeY) implements KernelCallNode {
 
     public static final int CORNER_COUNT = 8;
 

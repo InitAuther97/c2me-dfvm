@@ -9,8 +9,8 @@ import java.util.List;
 import java.util.Objects;
 
 /// Read-only view of a type solver's dense node types and call summaries.
-/// Both orders survive compression, so only the ID lookup has to change.
-final class KernelTypes implements TypeProvider {
+/// Both orders survive compression. The kernel updates its ID lookup in place.
+public final class KernelTypes implements TypeProvider {
     private final Kernel kernel;
     private final IrType[] values;
     private final List<IntegerType> volume;
@@ -19,10 +19,6 @@ final class KernelTypes implements TypeProvider {
         this.kernel = kernel;
         this.values = values;
         this.volume = volume;
-    }
-
-    KernelTypes remap(Kernel kernel) {
-        return new KernelTypes(kernel, values, volume);
     }
 
     @Override

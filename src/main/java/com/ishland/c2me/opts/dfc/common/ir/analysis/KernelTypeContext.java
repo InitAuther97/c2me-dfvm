@@ -39,7 +39,8 @@ public record KernelTypeContext(int descriptor, List<IrType> arguments, List<Int
 
     @Override
     public KernelTypeContext remap(NodeIdMapping mapping) {
-        return new KernelTypeContext(mapping.map(descriptor), arguments, volume);
+        final int next = mapping.map(descriptor);
+        return next == descriptor ? this : new KernelTypeContext(next, arguments, volume);
     }
 
     @Override

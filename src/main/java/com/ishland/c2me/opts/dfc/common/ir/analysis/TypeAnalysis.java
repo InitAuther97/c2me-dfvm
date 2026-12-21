@@ -25,9 +25,11 @@ import java.util.function.IntConsumer;
 public final class TypeAnalysis implements Analysis<TypeAnalysis>, TypeProvider {
 
     private final IrType[] types;
+    private int length;
 
-    private TypeAnalysis(IrType[] types) {
+    private TypeAnalysis(IrType[] types, int length) {
         this.types = types;
+        this.length = length;
     }
 
     public static TypeAnalysis build(GraphContext context) {
@@ -43,13 +45,12 @@ public final class TypeAnalysis implements Analysis<TypeAnalysis>, TypeProvider 
 
     @Override
     public IrType getType(int id) {
-        return Objects.requireNonNull(types[id], "No type for a deleted node");
+        return Objects.requireNonNull(types[Objects.checkIndex(id, length)], "No type for a deleted node");
     }
 
     @Override
-    public TypeAnalysis remap(NodeIdMapping mapping) {
-        final var compact = mapping.remap(types, IrType[]::new);
-        return compact == types ? this : new TypeAnalysis(compact);
+    public void remap(NodeIdMapping mapping) {
+        if (mapping.markRemapped(this)) length = mapping.remapInPlace(types, length);
     }
 
     @Override
@@ -174,7 +175,7 @@ public final class TypeAnalysis implements Analysis<TypeAnalysis>, TypeProvider 
             this.changes = changes;
             shared = established;
             types = established.types;
-            initialized = types.length;
+            initialized = established.length;
         }
 
         private Solver(GraphContext context, TypeProvider initial) {
@@ -208,19 +209,19 @@ public final class TypeAnalysis implements Analysis<TypeAnalysis>, TypeProvider 
         }
 
         private TypeAnalysis snapshot() {
-            if (shared == null) {
-                if (types.length != initialized) types = Arrays.copyOf(types, initialized);
-                shared = new TypeAnalysis(types);
-            }
+            if (shared == null) shared = new TypeAnalysis(types, initialized);
             return shared;
         }
 
         /// Compact the initialized prefix. Nodes added since the last solve
         /// still follow that prefix and will be initialized by the next solve.
         void remap(NodeIdMapping mapping) {
-            shared = snapshot().remap(mapping);
-            types = shared.types;
-            initialized = types.length;
+            if (shared == null) {
+                initialized = mapping.remapInPlace(types, initialized);
+            } else {
+                shared.remap(mapping);
+                initialized = shared.length;
+            }
             mapping.remapInPlace(pending);
         }
 
@@ -242,6 +243,9 @@ public final class TypeAnalysis implements Analysis<TypeAnalysis>, TypeProvider 
                 final int capacity = Math.max(size, types.length + (types.length >> 1));
                 types = Arrays.copyOf(types, capacity);
                 shared = null;
+            } else if (size > initialized) {
+                // Compression left spare capacity in a possibly published table.
+                writableTypes();
             }
             while (initialized < size) {
                 final int id = initialized++;

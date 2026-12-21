@@ -5,7 +5,6 @@ import com.ishland.c2me.opts.dfc.common.ir.analysis.TypeProvider;
 import com.ishland.c2me.opts.dfc.common.ir.export.GraphBuilder;
 import com.ishland.c2me.opts.dfc.common.ir.graph.IrGraph;
 import com.ishland.c2me.opts.dfc.common.ir.node.IrNode;
-import com.ishland.c2me.opts.dfc.common.ir.node.hir.HIRNode;
 import com.ishland.c2me.opts.dfc.common.ir.phase.scalar.Canonicalizer;
 import com.ishland.c2me.opts.dfc.common.ir.type.FormalType;
 import com.ishland.c2me.opts.dfc.common.ir.type.IrType;
@@ -14,7 +13,7 @@ import com.ishland.c2me.opts.dfc.common.ir.type.IrType;
 /// Value operand 0 is a {@link PackedVolumeNode}. The remaining operands
 /// identify the work item and other arguments. Compatible requests share
 /// a single producer fill in the execution plan.
-public enum KernelInvokeNode implements HIRNode {
+public enum KernelInvokeNode implements KernelCallNode {
 
     INVOKE;
 

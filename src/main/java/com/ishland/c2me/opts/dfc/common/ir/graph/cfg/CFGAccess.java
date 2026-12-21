@@ -28,33 +28,12 @@ public sealed interface CFGAccess {
 
     boolean isAtLeast(Status<?> status);
 
-    /// Blocks are sorted by begin ID. Stable compression preserves their
-    /// indices, so only the program and block endpoints need new node IDs.
-    default CFGAccess remap(NodeIdMapping mapping) {
-        final var previous = (BasicBlock) this;
-        final int begin = mapping.map(previous.begin);
-        final int end = mapping.map(previous.end);
-        final int endBlock = previous.endBlock;
-        long[] blocks = previous.basicBlocks;
-        for (int i = 0; i < blocks.length; i++) {
-            final long mapped = mapping.mapPair(blocks[i]);
-            if (mapped == blocks[i]) continue;
-            if (blocks == previous.basicBlocks) blocks = blocks.clone();
-            blocks[i] = mapped;
-        }
-        if (blocks == previous.basicBlocks && begin == previous.begin && end == previous.end) return this;
-        return switch (previous) {
-            case LoopNest n -> new LoopNest(begin, end, endBlock, blocks, n.mergeBlocks, n.splitBlocks,
-                    n.cfg, n.dom, n.pdom, n.loopHeaders, n.loops, n.blockToLoop, n.parentAndDepth);
-            case LoopBody b -> new LoopBody(begin, end, endBlock, blocks, b.mergeBlocks, b.splitBlocks,
-                    b.cfg, b.dom, b.pdom, b.loopHeaders, b.loops);
-            case LoopHeader h -> new LoopHeader(begin, end, endBlock, blocks, h.mergeBlocks, h.splitBlocks,
-                    h.cfg, h.dom, h.pdom, h.loopHeaders);
-            case Dominator d -> new Dominator(begin, end, endBlock, blocks, d.mergeBlocks, d.splitBlocks,
-                    d.cfg, d.dom, d.pdom);
-            case FlowGraph f -> new FlowGraph(begin, end, endBlock, blocks, f.mergeBlocks, f.splitBlocks, f.cfg);
-            default -> new BasicBlock(begin, end, endBlock, blocks);
-        };
+    /// Upgrading a CFG shares the block array across levels. Stable ID
+    /// compression preserves block order and all block-indexed analyses.
+    default void remap(NodeIdMapping mapping) {
+        final long[] blocks = ((BasicBlock) this).basicBlocks;
+        if (!mapping.markRemapped(blocks)) return;
+        for (int i = 0; i < blocks.length; i++) blocks[i] = mapping.mapPair(blocks[i]);
     }
 
     record Workspace(IntArrayList po, BitSet visited, Stack<IntArrayList> stack) {
@@ -68,7 +47,9 @@ public sealed interface CFGAccess {
         final int basic = base == null ? -1 : base.idx;
         final int max = target.idx;
         assert initial == null || !initial.isAtLeast(target) : "No need to build";
-        int begin = -1, end = -1, endBlock = -1;
+        final long program = graph.getProgramAt(programIdx);
+        final int begin = LongUtil.getLow(program), end = LongUtil.getHigh(program);
+        int endBlock = -1;
         long[] basicBlocks = null;
         BitSet mergeBlocks = null, splitBlocks = null;
         EdgeAccessor cfg = null;
@@ -99,8 +80,6 @@ public sealed interface CFGAccess {
                 // fallthrough
             case 0:
                 final var bb = (BasicBlock) base;
-                begin = bb.begin;
-                end = bb.end;
                 endBlock = bb.endBlock;
                 basicBlocks = bb.basicBlocks;
                 // fallthrough
@@ -115,9 +94,6 @@ public sealed interface CFGAccess {
         final var visited = workspace.visited;
         switch (basic) {
             case -1:
-                final long program = graph.getProgramAt(programIdx);
-                begin = LongUtil.getLow(program);
-                end = LongUtil.getHigh(program);
                 int bbs = CFGHelper.countBlocks(graph, begin, end, po);
                 basicBlocks = new long[bbs];
                 CFGHelper.identifyBasicBlocks(graph, po, visited, begin, end, basicBlocks);
@@ -186,12 +162,12 @@ public sealed interface CFGAccess {
                 break;
         }
         return target.cast(switch (max) {
-            case 0 -> new BasicBlock(begin, end, endBlock, basicBlocks);
-            case 1 -> new FlowGraph(begin, end, endBlock, basicBlocks, mergeBlocks, splitBlocks, cfg);
-            case 2 -> new Dominator(begin, end, endBlock, basicBlocks, mergeBlocks, splitBlocks, cfg, dom, pdom);
-            case 3 -> new LoopHeader(begin, end, endBlock, basicBlocks, mergeBlocks, splitBlocks, cfg, dom, pdom, loopHeaders);
-            case 4 -> new LoopBody(begin, end, endBlock, basicBlocks, mergeBlocks, splitBlocks, cfg, dom, pdom, loopHeaders, loops);
-            case 5 -> new LoopNest(begin, end, endBlock, basicBlocks, mergeBlocks, splitBlocks, cfg, dom, pdom, loopHeaders, loops, blockToLoop, parentAndDepth);
+            case 0 -> new BasicBlock(endBlock, basicBlocks);
+            case 1 -> new FlowGraph(endBlock, basicBlocks, mergeBlocks, splitBlocks, cfg);
+            case 2 -> new Dominator(endBlock, basicBlocks, mergeBlocks, splitBlocks, cfg, dom, pdom);
+            case 3 -> new LoopHeader(endBlock, basicBlocks, mergeBlocks, splitBlocks, cfg, dom, pdom, loopHeaders);
+            case 4 -> new LoopBody(endBlock, basicBlocks, mergeBlocks, splitBlocks, cfg, dom, pdom, loopHeaders, loops);
+            case 5 -> new LoopNest(endBlock, basicBlocks, mergeBlocks, splitBlocks, cfg, dom, pdom, loopHeaders, loops, blockToLoop, parentAndDepth);
             default -> throw new IllegalArgumentException("Target status is unknown: " + max);
         });
     }
@@ -240,20 +216,17 @@ public sealed interface CFGAccess {
     }
 
     sealed class BasicBlock extends Base {
-        protected final int begin, end;
         protected final int endBlock;
         protected final long[] basicBlocks;
 
-        protected BasicBlock(int idx, int begin, int end, int endBlock, long[] basicBlocks) {
+        protected BasicBlock(int idx, int endBlock, long[] basicBlocks) {
             super(idx);
-            this.begin = begin;
-            this.end = end;
             this.endBlock = endBlock;
             this.basicBlocks = basicBlocks;
         }
 
-        BasicBlock(int begin, int end, int endBlock, long[] basicBlocks) {
-            this(Status.BASIC_BLOCK.idx, begin, end, endBlock, basicBlocks);
+        BasicBlock(int endBlock, long[] basicBlocks) {
+            this(Status.BASIC_BLOCK.idx, endBlock, basicBlocks);
         }
 
         public final int getEndBlock() {
@@ -295,17 +268,17 @@ public sealed interface CFGAccess {
         protected final BitSet splitBlocks;
         protected final EdgeAccessor cfg;
 
-        protected FlowGraph(int idx, int begin, int end, int endBlock, long[] basicBlocks,
+        protected FlowGraph(int idx, int endBlock, long[] basicBlocks,
                   BitSet mergeBlocks, BitSet splitBlocks, EdgeAccessor cfg) {
-            super(idx, begin, end, endBlock, basicBlocks);
+            super(idx, endBlock, basicBlocks);
             this.mergeBlocks = mergeBlocks;
             this.splitBlocks = splitBlocks;
             this.cfg = cfg;
         }
 
-        FlowGraph(int begin, int end, int endBlock, long[] basicBlocks,
+        FlowGraph(int endBlock, long[] basicBlocks,
                   BitSet mergeBlocks, BitSet splitBlocks, EdgeAccessor cfg) {
-            this(Status.FLOW_GRAPH.idx, begin, end, endBlock, basicBlocks, mergeBlocks, splitBlocks, cfg);
+            this(Status.FLOW_GRAPH.idx, endBlock, basicBlocks, mergeBlocks, splitBlocks, cfg);
         }
 
         public final boolean isIdxMergeBlock(int bbIdx) {
@@ -335,18 +308,18 @@ public sealed interface CFGAccess {
         protected final DomTree dom;
         protected final DomTree pdom;
 
-        protected Dominator(int idx, int begin, int end, int endBlock, long[] basicBlocks,
+        protected Dominator(int idx, int endBlock, long[] basicBlocks,
                             BitSet mergeBlocks, BitSet splitBlocks, EdgeAccessor cfg,
                             DomTree dom, DomTree pdom) {
-            super(idx, begin, end, endBlock, basicBlocks, mergeBlocks, splitBlocks, cfg);
+            super(idx, endBlock, basicBlocks, mergeBlocks, splitBlocks, cfg);
             this.dom = dom;
             this.pdom = pdom;
         }
 
-        Dominator(int begin, int end, int endBlock, long[] basicBlocks,
+        Dominator(int endBlock, long[] basicBlocks,
                   BitSet mergeBlocks, BitSet splitBlocks, EdgeAccessor cfg,
                   DomTree dom, DomTree pdom) {
-            this(Status.DOMINATOR.idx, begin, end, endBlock, basicBlocks, mergeBlocks, splitBlocks, cfg, dom, pdom);
+            this(Status.DOMINATOR.idx, endBlock, basicBlocks, mergeBlocks, splitBlocks, cfg, dom, pdom);
         }
 
         public final DomTree getDomTree() {
@@ -386,17 +359,17 @@ public sealed interface CFGAccess {
 
         protected final BitSet loopHeaders;
 
-        protected LoopHeader(int idx, int begin, int end, int endBlock, long[] basicBlocks,
+        protected LoopHeader(int idx, int endBlock, long[] basicBlocks,
                              BitSet mergeBlocks, BitSet splitBlocks, EdgeAccessor cfg,
                              DomTree dom, DomTree pdom, BitSet loopHeaders) {
-            super(idx, begin, end, endBlock, basicBlocks, mergeBlocks, splitBlocks, cfg, dom, pdom);
+            super(idx, endBlock, basicBlocks, mergeBlocks, splitBlocks, cfg, dom, pdom);
             this.loopHeaders = loopHeaders;
         }
 
-        LoopHeader(int begin, int end, int endBlock, long[] basicBlocks,
+        LoopHeader(int endBlock, long[] basicBlocks,
                    BitSet mergeBlocks, BitSet splitBlocks, EdgeAccessor cfg,
                    DomTree dom, DomTree pdom, BitSet loopHeaders) {
-            this(Status.LOOP_HEADER.idx, begin, end, endBlock, basicBlocks, mergeBlocks, splitBlocks, cfg, dom, pdom, loopHeaders);
+            this(Status.LOOP_HEADER.idx, endBlock, basicBlocks, mergeBlocks, splitBlocks, cfg, dom, pdom, loopHeaders);
         }
 
         public final boolean isBlockLoopHeader(int blockIdx) {
@@ -412,19 +385,19 @@ public sealed interface CFGAccess {
 
         protected final CFGLoop[] loops;
 
-        protected LoopBody(int idx, int begin, int end, int endBlock, long[] basicBlocks,
+        protected LoopBody(int idx, int endBlock, long[] basicBlocks,
                            BitSet mergeBlocks, BitSet splitBlocks, EdgeAccessor cfg,
                            DomTree dom, DomTree pdom, BitSet loopHeaders,
                            CFGLoop[] loops) {
-            super(idx, begin, end, endBlock, basicBlocks, mergeBlocks, splitBlocks, cfg, dom, pdom, loopHeaders);
+            super(idx, endBlock, basicBlocks, mergeBlocks, splitBlocks, cfg, dom, pdom, loopHeaders);
             this.loops = loops;
         }
 
-        LoopBody(int begin, int end, int endBlock, long[] basicBlocks,
+        LoopBody(int endBlock, long[] basicBlocks,
                  BitSet mergeBlocks, BitSet splitBlocks, EdgeAccessor cfg,
                  DomTree dom, DomTree pdom, BitSet loopHeaders,
                  CFGLoop[] loops) {
-            this(Status.LOOP_BODY.idx, begin, end, endBlock, basicBlocks, mergeBlocks, splitBlocks, cfg, dom, pdom, loopHeaders, loops);
+            this(Status.LOOP_BODY.idx, endBlock, basicBlocks, mergeBlocks, splitBlocks, cfg, dom, pdom, loopHeaders, loops);
         }
 
         public CFGLoop getLoopFromHeader(int headerIdx) {
@@ -437,11 +410,11 @@ public sealed interface CFGAccess {
         private final int[] blockToLoop;
         private final long[] parentAndDepth;
 
-        LoopNest(int begin, int end, int endBlock, long[] basicBlocks,
+        LoopNest(int endBlock, long[] basicBlocks,
                  BitSet mergeBlocks, BitSet splitBlocks, EdgeAccessor cfg,
                  DomTree dom, DomTree pdom, BitSet loopHeaders,
                  CFGLoop[] loops, int[] blockToLoop, long[] parentAndDepth) {
-            super(Status.LOOP_NEST.idx, begin, end, endBlock, basicBlocks, mergeBlocks, splitBlocks, cfg, dom, pdom, loopHeaders, loops);
+            super(Status.LOOP_NEST.idx, endBlock, basicBlocks, mergeBlocks, splitBlocks, cfg, dom, pdom, loopHeaders, loops);
             this.blockToLoop = blockToLoop;
             this.parentAndDepth = parentAndDepth;
         }

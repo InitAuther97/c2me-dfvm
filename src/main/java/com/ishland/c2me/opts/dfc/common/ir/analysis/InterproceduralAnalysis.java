@@ -4,18 +4,17 @@ import com.ishland.c2me.opts.dfc.common.ir.analysis.KernelDependencyAnalysis.Cal
 import com.ishland.c2me.opts.dfc.common.ir.analysis.KernelDependencyAnalysis.Kernel;
 import com.ishland.c2me.opts.dfc.common.ir.graph.NodeIdMapping;
 import com.ishland.c2me.opts.dfc.common.ir.node.hir.kernel.KernelNode;
-import it.unimi.dsi.fastutil.ints.Int2ObjectMap;
-import it.unimi.dsi.fastutil.ints.Int2ObjectMaps;
-import it.unimi.dsi.fastutil.ints.Int2ObjectOpenHashMap;
 
+import java.util.Collections;
 import java.util.HashMap;
+import java.util.HashSet;
 import java.util.List;
 import java.util.Map;
+import java.util.Set;
 
-/// Immutable results for the entry launches and all distinct bindings reached
-/// from them. Each concrete analysis has its own class key in the manager.
-public abstract class InterproceduralAnalysis<K extends InterproceduralAnalysis.Context<K>,
-        R extends InterproceduralAnalysis.Result<K, R>> {
+/// Results for all bindings reached from the requested launches. Only stable
+/// compression may change their node IDs. Keys remain immutable.
+public abstract class InterproceduralAnalysis<K extends InterproceduralAnalysis.Context<K>, S, R> {
 
     /// The descriptor and the analysis-specific facts bound to its formals.
     public interface Context<K> {
@@ -38,75 +37,108 @@ public abstract class InterproceduralAnalysis<K extends InterproceduralAnalysis.
         }
     }
 
-    /// One solved body. Repeated call sites may refer to the same context.
-    public abstract static class Result<K, R> {
-        final Kernel kernel;
-        private final K context;
+    /// A binding and its local result. Distinct call slots can reuse a child.
+    public static final class Result<K, S, R> {
+        private K binding;
+        private final S summary;
+        private final R snapshot;
         private final Map<CallSite, K> callees;
 
-        Result(Kernel kernel, K context, Map<CallSite, K> callees) {
-            this.kernel = kernel;
-            this.context = context;
-            this.callees = Map.copyOf(callees);
+        Result(K binding, S summary, R snapshot, Map<CallSite, K> callees) {
+            this.binding = binding;
+            this.summary = summary;
+            this.snapshot = snapshot;
+            this.callees = callees.isEmpty() ? Map.of() : new HashMap<>(callees);
         }
 
-        public final K context() {
-            return context;
+        public K binding() {
+            return binding;
         }
 
-        public final Map<CallSite, K> callees() {
-            return callees;
+        public S summary() {
+            return summary;
         }
 
-        /// Dense local indices survive compression. Translate any extra graph
-        /// IDs held by this analysis and reuse the remaining local storage.
-        abstract R remap(NodeIdMapping mapping, Kernel kernel, K context, Map<CallSite, K> callees);
-    }
+        public R snapshot() {
+            return snapshot;
+        }
 
-    record Snapshot<K, R>(Int2ObjectMap<K> entries, Map<K, R> contexts) {
-        Snapshot {
-            entries = Int2ObjectMaps.unmodifiable(entries);
-            contexts = Map.copyOf(contexts);
+        public Map<CallSite, K> callees() {
+            return Collections.unmodifiableMap(callees);
+        }
+
+        private void remap(NodeIdMapping mapping, Map<K, K> keys, KernelDependencyAnalysis graph) {
+            binding = keys.get(binding);
+            if (callees.isEmpty()) return;
+            final var old = new HashMap<>(callees);
+            callees.clear();
+            old.forEach((site, child) -> callees.put(graph.translatedSite(mapping, site), keys.get(child)));
         }
     }
 
-    private final Snapshot<K, R> snapshot;
+    private final KernelDependencyAnalysis callGraph;
+    private final Set<K> entries;
+    private final Map<K, Result<K, S, R>> completed;
 
-    InterproceduralAnalysis(Snapshot<K, R> snapshot) {
-        this.snapshot = snapshot;
+    InterproceduralAnalysis(KernelDependencyAnalysis callGraph, Set<K> entries, Map<K, Result<K, S, R>> completed) {
+        this.callGraph = callGraph;
+        this.entries = new HashSet<>(entries);
+        this.completed = new HashMap<>(completed);
+        callGraph.track(this);
     }
 
-    public final R entry(int descriptor) {
-        final K key = snapshot.entries().get(descriptor);
-        if (key == null) throw new IllegalArgumentException("Not an entry kernel: " + descriptor);
-        return snapshot.contexts().get(key);
+    public final KernelDependencyAnalysis callGraph() {
+        return callGraph;
     }
 
-    public final Map<K, R> contexts() {
-        return snapshot.contexts();
+    /// Explicit requests, including multiple bindings of the same descriptor.
+    public final Set<K> entries() {
+        return Collections.unmodifiableSet(entries);
+    }
+
+    public final Result<K, S, R> entry(int descriptor) {
+        K found = null;
+        for (K key : entries) {
+            if (key.descriptor() != descriptor) continue;
+            if (found != null) throw new IllegalArgumentException("Multiple bindings for entry " + descriptor);
+            found = key;
+        }
+        if (found == null) throw new IllegalArgumentException("Not an entry kernel: " + descriptor);
+        return completed.get(found);
+    }
+
+    public final Map<K, Result<K, S, R>> contexts() {
+        return Collections.unmodifiableMap(completed);
     }
 
     public final boolean invalidatedBy(AnalysisChanges changes) {
         return changes.edited;
     }
 
-    final Snapshot<K, R> remapContexts(NodeIdMapping mapping) {
-        final var entries = new Int2ObjectOpenHashMap<K>(snapshot.entries().size());
-        final var kernels = new Int2ObjectOpenHashMap<Kernel>();
+    /// The call graph remaps all its views together, including speculative
+    /// results that share the graph but are outside the manager's cache.
+    public final void remap(NodeIdMapping mapping) {
+        callGraph.remap(mapping);
+    }
+
+    /// Rebuild hash indices around immutable keys. The solver snapshots
+    /// already refer to the same kernels and retain their dense indices.
+    final void remapContexts(NodeIdMapping mapping) {
         final var keys = new HashMap<K, K>();
-        for (K key : contexts().keySet()) keys.put(key, key.remap(mapping));
-        for (K entry : snapshot.entries().values()) {
-            final K translated = keys.get(entry);
-            entries.put(translated.descriptor(), translated);
+        for (K key : completed.keySet()) keys.put(key, key.remap(mapping));
+        final var roots = Set.copyOf(entries);
+        entries.clear();
+        for (K entry : roots) entries.add(keys.get(entry));
+        final var results = List.copyOf(completed.values());
+        completed.clear();
+        for (var result : results) {
+            result.remap(mapping, keys, callGraph);
+            completed.put(result.binding(), result);
         }
-        final var compact = new HashMap<K, R>();
-        contexts().forEach((key, result) -> {
-            final Kernel kernel = kernels.computeIfAbsent(key.descriptor(), _ -> result.kernel.remap(mapping));
-            final K translated = keys.get(key);
-            final var links = new HashMap<CallSite, K>();
-            result.callees().forEach((site, child) -> links.put(site.remap(mapping), keys.get(child)));
-            compact.put(translated, result.remap(mapping, kernel, translated, links));
-        });
-        return new Snapshot<>(entries, compact);
+    }
+
+    @FunctionalInterface
+    interface Factory<K, S, R, A> {
+        A create(KernelDependencyAnalysis callGraph, Set<K> entries, Map<K, Result<K, S, R>> completed);
     }
 }

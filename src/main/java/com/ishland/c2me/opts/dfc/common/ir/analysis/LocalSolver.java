@@ -16,8 +16,7 @@ interface LocalSolver<K, S, R> {
     K bind(CallSite site, Kernel target);
     void receive(CallSite site, S summary);
 
-    /// Only bound kernels publish a summary. Verification can discard a
-    /// finished child immediately after receiving it.
+    /// Publish the caller-visible summary before transferring storage.
     S summary();
 
     /// Terminal operation. The solver may transfer ownership of its storage.

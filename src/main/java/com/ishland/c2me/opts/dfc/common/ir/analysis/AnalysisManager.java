@@ -40,10 +40,10 @@ public final class AnalysisManager {
     public void compressed(int previousRevision, NodeIdMapping mapping) {
         if (tracking != null && !tracking.reset) {
             baseline.values().removeIf(result -> result.invalidatedBy(tracking));
-            baseline.replaceAll((_, result) -> result.remap(mapping));
+            baseline.values().forEach(result -> result.remap(mapping));
         }
         if (revision != previousRevision) return;
-        if (current != baseline) current.replaceAll((_, result) -> result.remap(mapping));
+        if (current != baseline) current.values().forEach(result -> result.remap(mapping));
         revision = graph.modCount();
     }
 
@@ -133,12 +133,10 @@ public final class AnalysisManager {
         current = previous;
     }
 
+    /// Live HIR variance. Successful tracked edits update the cached instance
+    /// at the end of the batch. Reacquire it after invalidation.
     public UniformityAnalysis uniformity() {
         return getOrCompute(UniformityAnalysis.class, UniformityAnalysis::build);
-    }
-
-    public InterproceduralUniformityAnalysis interproceduralUniformity() {
-        return getOrCompute(InterproceduralUniformityAnalysis.class, InterproceduralUniformityAnalysis::build);
     }
 
     public KernelDependencyAnalysis kernelDependencies() {

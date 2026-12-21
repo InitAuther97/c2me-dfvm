@@ -2,6 +2,7 @@ package com.ishland.c2me.opts.dfc.common.ir.node;
 
 import com.ishland.c2me.opts.dfc.common.ir.GraphContext;
 import com.ishland.c2me.opts.dfc.common.ir.analysis.TypeProvider;
+import com.ishland.c2me.opts.dfc.common.ir.analysis.UniformityAnalysis;
 import com.ishland.c2me.opts.dfc.common.ir.export.GraphBuilder;
 import com.ishland.c2me.opts.dfc.common.ir.graph.EdgeAccessor;
 import com.ishland.c2me.opts.dfc.common.ir.graph.value.GraphUtil;
@@ -39,6 +40,15 @@ public interface IrNode {
      * {@link TypeProvider#getType} only when the complete type is required.
      */
     IrType compute(IrGraph graph, int id, TypeProvider types, GraphContext ctx);
+
+    /// HIR only. An ordinary value can vary with a formal slot if any of its
+    /// inputs can. Kernel boundaries substitute the callee's used slots.
+    default boolean computeVariance(IrGraph graph, int id, int slot, UniformityAnalysis variance) {
+        for (int input : graph.getValue().getOperands(id)) {
+            if (variance.variesWith(input, slot)) return true;
+        }
+        return false;
+    }
 
     /**
      * Try to peephole at this node and make a better replacement.

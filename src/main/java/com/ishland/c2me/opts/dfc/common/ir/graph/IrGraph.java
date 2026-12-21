@@ -243,7 +243,7 @@ public class IrGraph {
         availableIds.clear();
         nodes.removeElements(size, nodes.size());
         nodes.trim();
-        return new NodeIdMapping(ids, size);
+        return new NodeIdMapping(ids);
     }
 
     public boolean isOrphan(int id) {

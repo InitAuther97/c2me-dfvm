@@ -2,6 +2,7 @@ package com.ishland.c2me.opts.dfc.common.ir.node.hir.kernel;
 
 import com.ishland.c2me.opts.dfc.common.ir.GraphContext;
 import com.ishland.c2me.opts.dfc.common.ir.analysis.TypeProvider;
+import com.ishland.c2me.opts.dfc.common.ir.analysis.UniformityAnalysis;
 import com.ishland.c2me.opts.dfc.common.ir.export.GraphBuilder;
 import com.ishland.c2me.opts.dfc.common.ir.graph.IrGraph;
 import com.ishland.c2me.opts.dfc.common.ir.node.IrNode;
@@ -24,6 +25,13 @@ public record KernelArgumentNode(
     @Override
     public IrType initialType() {
         return type;
+    }
+
+    @Override
+    public boolean computeVariance(IrGraph graph, int id, int slot, UniformityAnalysis variance) {
+        if (slot != this.slot) return false;
+        final var owner = (KernelNode) graph.getNode(IrNode.association(graph, id, 0));
+        return slot >= owner.uniformArgumentCount();
     }
 
     @Override

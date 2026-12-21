@@ -2,11 +2,8 @@ package com.ishland.c2me.opts.dfc.common.ir.graph;
 
 import com.ishland.c2me.opts.dfc.common.ir.node.IrNode;
 import com.ishland.c2me.opts.dfc.common.ir.node.hir.group.GroupNode;
-import com.ishland.c2me.opts.dfc.common.ir.node.hir.kernel.FindFirstNode;
-import com.ishland.c2me.opts.dfc.common.ir.node.hir.kernel.InterpolatedNode;
-import com.ishland.c2me.opts.dfc.common.ir.node.hir.kernel.IntervalSelectNode;
 import com.ishland.c2me.opts.dfc.common.ir.node.hir.kernel.KernelArgumentNode;
-import com.ishland.c2me.opts.dfc.common.ir.node.hir.kernel.KernelInvokeNode;
+import com.ishland.c2me.opts.dfc.common.ir.node.hir.kernel.KernelCallNode;
 import com.ishland.c2me.opts.dfc.common.ir.node.hir.kernel.KernelNode;
 import com.ishland.c2me.opts.dfc.common.ir.node.hir.kernel.KernelRootNode;
 import com.ishland.c2me.opts.dfc.common.ir.node.mir.cfg.ConstantPoolNode;
@@ -42,8 +39,7 @@ public enum AssociationKind {
         }
         if (from instanceof KernelNode) {
             if (to instanceof KernelArgumentNode) return OWNER;
-            if (to instanceof KernelInvokeNode || to instanceof InterpolatedNode
-                    || to instanceof FindFirstNode || to instanceof IntervalSelectNode) return CALLEE;
+            if (to instanceof KernelCallNode) return CALLEE;
         }
         return null;
     }
